@@ -17,6 +17,37 @@ use whatsapp_rust::{
     ParticipantChangeResponse,
 };
 
+/// What to tell the user about a history share.
+fn history_outcome(outcome: &whatsapp_rust::GroupHistoryShareOutcome) -> String {
+    use whatsapp_rust::{GroupHistoryShareOutcome as O, GroupHistorySkipReason as R};
+    match outcome {
+        O::Shared { .. } => "Mensagens recentes compartilhadas com quem entrou.".to_owned(),
+        O::NotRequested => "Membro adicionado.".to_owned(),
+        O::Skipped(R::SenderNotAuthorized) => {
+            "Membro adicionado. Só admins podem compartilhar mensagens recentes neste grupo."
+                .to_owned()
+        }
+        O::Skipped(R::SharingDisabled) => {
+            "Membro adicionado. O WhatsApp não liberou o compartilhamento de mensagens recentes neste grupo."
+                .to_owned()
+        }
+        O::Skipped(R::NoEligibleMessages) => {
+            "Membro adicionado. Não há mensagens de texto recentes para compartilhar.".to_owned()
+        }
+        O::Skipped(R::NoOptedInSuccessfulRecipients) => {
+            "Ninguém foi adicionado, então nada foi compartilhado.".to_owned()
+        }
+        O::Skipped(R::UnsupportedGroup) => {
+            "Membro adicionado. Este tipo de grupo não aceita mensagens recentes.".to_owned()
+        }
+        O::Skipped(_) => {
+            "Membro adicionado, mas o WhatsApp não confirmou se pode compartilhar o histórico agora."
+                .to_owned()
+        }
+        _ => "Membro adicionado, mas o envio das mensagens recentes falhou.".to_owned(),
+    }
+}
+
 impl Worker {
     /// The archived group, when it is one we are in.
     fn managed_group(&self, chat: &str) -> Option<Chat> {
@@ -79,7 +110,53 @@ impl Worker {
 
     /// Adds `members` to the group. Ourselves and anyone already in it are
     /// left out.
-    pub(super) fn add_group_members(&mut self, chat: ChatId, members: Vec<ChatId>) {
+    /// The group's recent text messages, as WhatsApp's history share takes
+    /// them. The library keeps only what its limits allow.
+    fn recent_history(&self, chat: &str, group: &Jid) -> Vec<wa::WebMessageInfo> {
+        let me = self.me();
+        let messages = self.archive.messages(chat, None, 400).unwrap_or_default();
+        messages
+            .into_iter()
+            .filter(|message| !crate::model::local_message_id(&message.id))
+            .filter_map(|message| {
+                let Content::Text { text, .. } = &message.content else {
+                    return None;
+                };
+                if text.trim().is_empty() || message.timestamp <= 0 {
+                    return None;
+                }
+                let sender = if message.from_me {
+                    me.clone()
+                } else {
+                    message.sender.clone()
+                };
+                if sender.is_empty() {
+                    return None;
+                }
+                let mut key = wa::MessageKey::default();
+                key.remote_jid = Some(group.to_string());
+                key.from_me = Some(message.from_me);
+                key.id = Some(message.id.clone());
+                key.participant = Some(sender.clone());
+                let mut body = wa::Message::default();
+                body.conversation = Some(text.clone());
+                let mut info = wa::WebMessageInfo::default();
+                info.key = MessageField::some(key);
+                info.message = MessageField::some(body);
+                info.message_timestamp = Some(message.timestamp as u64);
+                info.status = Some(wa::web_message_info::Status::SERVER_ACK);
+                info.participant = Some(sender);
+                Some(info)
+            })
+            .collect()
+    }
+
+    pub(super) fn add_group_members(
+        &mut self,
+        chat: ChatId,
+        members: Vec<ChatId>,
+        share_history: bool,
+    ) {
         let Some(row) = self.managed_group(&chat).filter(Chat::can_add_members) else {
             return self.group_managed(chat, GroupAnswer::Added(Err(Failure::Refused)));
         };
@@ -101,7 +178,16 @@ impl Worker {
             Ok(link) => link,
             Err(failure) => return self.group_managed(chat, GroupAnswer::Added(Err(failure))),
         };
-        log::info!("adding {} people to a group", jids.len());
+        let history = if share_history {
+            self.recent_history(&chat, &jid)
+        } else {
+            Vec::new()
+        };
+        log::info!(
+            "adding {} people to a group, sharing {} recent messages",
+            jids.len(),
+            history.len()
+        );
         self.emit(Event::GroupSaving {
             chat: chat.clone(),
             saving: true,
@@ -110,12 +196,28 @@ impl Worker {
         let commands = self.commands.clone();
         let waker = self.waker.clone();
         tokio::spawn(async move {
-            let result = client
-                .groups()
-                .add_participants(jid, &jids)
-                .await
-                .map(|answers| member_answers(&answers, &lids))
-                .map_err(|error| failure_of(&error));
+            let groups = client.groups();
+            let result = if history.is_empty() {
+                groups
+                    .add_participants(jid, &jids)
+                    .await
+                    .map(|answers| member_answers(&answers, &lids))
+                    .map_err(|error| failure_of(&error))
+            } else {
+                match groups
+                    .add_participants_with_history(jid, &jids, &jids, &history)
+                    .await
+                {
+                    Ok(added) => {
+                        log::info!("group history share: {:?}", added.history_share);
+                        let _ = commands.send(Command::GroupHistoryShared(history_outcome(
+                            &added.history_share,
+                        )));
+                        Ok(member_answers(&added.participants, &lids))
+                    }
+                    Err(error) => Err(failure_of(&error)),
+                }
+            };
             let _ = commands.send(Command::GroupManaged {
                 chat,
                 answer: GroupAnswer::Added(result),
@@ -646,6 +748,7 @@ mod tests {
             .handle_command(Command::AddGroupMembers {
                 chat: GROUP.into(),
                 members: vec![GRACE.into()],
+                share_history: false,
             })
             .await;
         worker

@@ -604,8 +604,18 @@ impl GbSettings {
     }
 
     pub fn next_id(&self) -> u64 {
-        let max_sched = self.scheduled_messages.iter().map(|m| m.id).max().unwrap_or(0);
-        let max_rule = self.auto_reply_rules.iter().map(|r| r.id).max().unwrap_or(0);
+        let max_sched = self
+            .scheduled_messages
+            .iter()
+            .map(|m| m.id)
+            .max()
+            .unwrap_or(0);
+        let max_rule = self
+            .auto_reply_rules
+            .iter()
+            .map(|r| r.id)
+            .max()
+            .unwrap_or(0);
         let max_rem = self.reminders.iter().map(|r| r.id).max().unwrap_or(0);
         max_sched.max(max_rule).max(max_rem).saturating_add(1)
     }
@@ -736,7 +746,8 @@ impl GbRuntimeState {
                 Ok(text) => TranslationState::Ready(text),
                 Err(err) => TranslationState::Failed(err),
             };
-            self.translations.insert((item.chat, item.message_id), state);
+            self.translations
+                .insert((item.chat, item.message_id), state);
             changed = true;
         }
         changed
@@ -948,7 +959,8 @@ pub fn resolve_downloads_dir(configured: Option<&Path>) -> PathBuf {
     if let Some(dir) = configured {
         return dir.to_path_buf();
     }
-    if let Some(dl) = directories::UserDirs::new().and_then(|u| u.download_dir().map(Path::to_path_buf))
+    if let Some(dl) =
+        directories::UserDirs::new().and_then(|u| u.download_dir().map(Path::to_path_buf))
     {
         return dl;
     }
@@ -1031,12 +1043,22 @@ pub fn export_chat_media(
 ) -> Result<(usize, Vec<String>, PathBuf), String> {
     let safe_name: String = chat_label
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .take(32)
         .collect();
     let folder = dest_root.join(format!(
         "ZapFast-Media-{}",
-        if safe_name.is_empty() { "chat" } else { &safe_name }
+        if safe_name.is_empty() {
+            "chat"
+        } else {
+            &safe_name
+        }
     ));
     std::fs::create_dir_all(&folder).map_err(|e| format!("Erro ao criar pasta: {e}"))?;
 
@@ -1069,7 +1091,15 @@ pub fn export_chat_media(
 pub fn format_local_short(ts: i64) -> String {
     jiff::Timestamp::from_second(ts)
         .map(|t| t.to_zoned(jiff::tz::TimeZone::system()))
-        .map(|z| format!("{:02}/{:02} {:02}:{:02}", z.day(), z.month(), z.hour(), z.minute()))
+        .map(|z| {
+            format!(
+                "{:02}/{:02} {:02}:{:02}",
+                z.day(),
+                z.month(),
+                z.hour(),
+                z.minute()
+            )
+        })
         .unwrap_or_else(|_| ts.to_string())
 }
 
@@ -1132,11 +1162,9 @@ mod tests {
 
     #[test]
     fn gtx_translation_parser_joins_segments() {
-        let sample = r#"[[["Olá mundo","Hello world",null,null,1],["!","!",null,null,1]],null,"en"]"#;
-        assert_eq!(
-            parse_gtx_translation(sample).as_deref(),
-            Some("Olá mundo!")
-        );
+        let sample =
+            r#"[[["Olá mundo","Hello world",null,null,1],["!","!",null,null,1]],null,"en"]"#;
+        assert_eq!(parse_gtx_translation(sample).as_deref(), Some("Olá mundo!"));
     }
 
     #[test]

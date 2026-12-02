@@ -842,9 +842,10 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                 Some(Icon::Clock),
                                 "Agendar mensagem…",
                             ) {
-                                app.actions.push(Action::ShowDialog(Dialog::GbScheduleMessage(
-                                    chat.id.clone(),
-                                )));
+                                app.actions
+                                    .push(Action::ShowDialog(Dialog::GbScheduleMessage(
+                                        chat.id.clone(),
+                                    )));
                             }
                             if !chat.is_group() && !chat.is_channel() {
                                 let watched = app.settings.gb.is_watching_online(&chat.id);
@@ -2723,6 +2724,8 @@ struct View<'a> {
     mention_names: &'a dyn Fn(&str) -> String,
     avatars: &'a HashMap<String, Option<PathBuf>>,
     contacts: &'a HashMap<String, crate::model::Contact>,
+    /// Member labels (per-group member tags) by `(chat, member)`.
+    member_labels: &'a HashMap<(crate::model::ChatId, String), String>,
     now: i64,
     /// Animate media only while this window is active.
     animate: bool,
@@ -2889,7 +2892,7 @@ fn estimated_height(message: &Message, width: f32, new_day: bool, notices: usize
         Content::Document { caption, .. } => 70.0 + caption_rows(caption),
         Content::Sticker { .. } => 140.0,
         Content::Audio { .. } => 60.0,
-        Content::DisappearingTimer { .. } => 0.0,
+        Content::DisappearingTimer { .. } | Content::GroupMembers { .. } => 0.0,
         _ => 40.0,
     };
     // Bubble padding, the sender line, and the row spacing, plus the date
@@ -3196,6 +3199,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         mention_names: &mention_names,
         avatars: &avatars,
         contacts: &app.contacts,
+        member_labels: &app.member_labels,
         now: crate::util::now(),
         animate: app.window_focused,
         motion_playing: app
@@ -3216,7 +3220,8 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         gb_monospace: app.settings.gb.monospace_messages,
         gb_translator_enabled: app.settings.gb.translator_enabled,
         gb_cycle_all_speeds: app.settings.gb.cycle_all_voice_speeds,
-        gb_blur_messages: app.settings.gb.privacy_blur_mode && app.settings.gb.privacy_blur_messages,
+        gb_blur_messages: app.settings.gb.privacy_blur_mode
+            && app.settings.gb.privacy_blur_messages,
         gb_preserve_view_once: app.settings.gb.preserve_view_once,
         gb_view_once_reveal_on_click: app.settings.gb.view_once_reveal_on_click,
         gb_view_once_android_pairing: app.settings.gb.view_once_android_pairing,
@@ -4936,6 +4941,36 @@ fn timer_notice(
         .inner
 }
 
+/// A centred chip saying who joined, left, was added or removed.
+fn member_notice(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    change: crate::model::MemberChange,
+    members: &[String],
+) -> egui::Response {
+    let you = || crate::i18n::gettext(view.locale, "You").into_owned();
+    let actor = if message.from_me {
+        you()
+    } else {
+        (view.names_or)(&message.sender, message.sender_name.as_deref())
+    };
+    let me = view.me;
+    let names: Vec<String> = members
+        .iter()
+        .map(|member| {
+            if me == Some(member.as_str()) {
+                you()
+            } else {
+                (view.names_or)(member, None)
+            }
+        })
+        .collect();
+    let text = crate::model::member_change_line(change, &actor, &names);
+    ui.vertical_centered(|ui| widgets::chip(ui, &view.palette, &text))
+        .inner
+}
+
 /// Draws a message row and returns its bubble response for scrolling.
 fn bubble(
     ui: &mut egui::Ui,
@@ -4949,6 +4984,9 @@ fn bubble(
     // who changed it and to what, with no bubble, avatar, or selection.
     if let Content::DisappearingTimer { seconds } = &message.content {
         return Some(timer_notice(ui, view, message, *seconds));
+    }
+    if let Content::GroupMembers { change, members } = &message.content {
+        return Some(member_notice(ui, view, message, *change, members));
     }
     let RunPlace {
         show_sender,
@@ -5612,9 +5650,13 @@ fn last_bubble_of_run(palette: &Palette, messages: &[Message], index: usize) -> 
 /// Whether `next` continues the run `message` belongs to: the same side,
 /// and in a group the same sender.
 fn same_run(message: &Message, next: &Message) -> bool {
-    !matches!(message.content, Content::DisappearingTimer { .. })
-        && !matches!(next.content, Content::DisappearingTimer { .. })
-        && message.from_me == next.from_me
+    !matches!(
+        message.content,
+        Content::DisappearingTimer { .. } | Content::GroupMembers { .. }
+    ) && !matches!(
+        next.content,
+        Content::DisappearingTimer { .. } | Content::GroupMembers { .. }
+    ) && message.from_me == next.from_me
         && (message.from_me || message.sender == next.sender)
 }
 
@@ -5682,12 +5724,41 @@ fn bubble_frame(
             ui.spacing_mut().item_spacing.y = 4.0;
             if show_sender && view.chat.is_group() {
                 let name = (view.names_or)(&message.sender, message.sender_name.as_deref());
-                let response = widgets::rich_text(
-                    ui,
-                    &name,
-                    theme::semibold(13.0),
-                    palette.sender(crate::util::hue(&message.sender)),
-                );
+                // As WhatsApp shows someone who is not in the contacts: the
+                // profile name, the number beside it, and the member's tag in
+                // this group under both.
+                let number = sender_number(view, &message.sender, &name);
+                let label = view
+                    .member_labels
+                    .get(&(view.chat.id.clone(), message.sender.clone()));
+                let response = ui
+                    .horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let response = widgets::rich_text(
+                            ui,
+                            &name,
+                            theme::semibold(13.0),
+                            palette.sender(crate::util::hue(&message.sender)),
+                        );
+                        if let Some(number) = &number {
+                            widgets::rich_text(
+                                ui,
+                                number,
+                                egui::FontId::proportional(12.0),
+                                palette.secondary,
+                            );
+                        }
+                        response
+                    })
+                    .inner;
+                if let Some(label) = label {
+                    widgets::rich_text(
+                        ui,
+                        label,
+                        egui::FontId::proportional(12.0),
+                        palette.secondary,
+                    );
+                }
                 let response = ui
                     .interact(
                         response.rect,
@@ -5854,7 +5925,10 @@ fn bubble_frame(
             ),
         );
     }
-    if view.gb_blur_messages && fill != Color32::TRANSPARENT && ui.is_rect_visible(inner.response.rect) {
+    if view.gb_blur_messages
+        && fill != Color32::TRANSPARENT
+        && ui.is_rect_visible(inner.response.rect)
+    {
         let hovered = ui
             .ctx()
             .pointer_hover_pos()
@@ -5865,11 +5939,8 @@ fn bubble_frame(
             } else {
                 10
             };
-            ui.painter().rect_filled(
-                inner.response.rect,
-                CornerRadius::same(r),
-                fill,
-            );
+            ui.painter()
+                .rect_filled(inner.response.rect, CornerRadius::same(r), fill);
             let hint = ui.painter().layout_no_wrap(
                 "••••••••••".to_owned(),
                 theme::regular(13.0),
@@ -6315,6 +6386,21 @@ fn quotes_me(view: &View<'_>, quoted: &crate::model::Quoted) -> bool {
 /// The name a quote's block draws for its sender, and the message label
 /// reads: `you` for our own message, otherwise the name `names_or` resolves,
 /// which prefers a saved contact name to the one the quote carries.
+/// The number shown beside a group sender's name: only for someone who is
+/// not in the contacts and is shown by their profile name, since a saved
+/// name needs no number and a bare number needs no repeat.
+fn sender_number(view: &View<'_>, sender: &str, shown: &str) -> Option<String> {
+    let saved = view
+        .contacts
+        .get(sender)
+        .and_then(|contact| contact.full_name.as_deref())
+        .is_some_and(|name| !name.trim().is_empty());
+    if saved || !shown.starts_with('~') {
+        return None;
+    }
+    crate::model::phone_of(sender).map(crate::util::phone)
+}
+
 fn quoted_sender_name(view: &View<'_>, quoted: &crate::model::Quoted, you: &str) -> String {
     if quotes_me(view, quoted) {
         you.to_owned()
@@ -7274,6 +7360,7 @@ pub(crate) fn list_menu(
         mention_names: &mention_names,
         avatars: &avatars,
         contacts: &app.contacts,
+        member_labels: &app.member_labels,
         now: crate::util::now(),
         // A row drawn outside the conversation holds still.
         animate: false,
@@ -7356,7 +7443,9 @@ fn selection_can_revoke(messages: &[Message], selected: &[String], now: i64) -> 
             if !message.from_me
                 || matches!(
                     message.content,
-                    Content::Revoked | Content::DisappearingTimer { .. }
+                    Content::Revoked
+                        | Content::DisappearingTimer { .. }
+                        | Content::GroupMembers { .. }
                 )
                 || now - message.timestamp > crate::app::REVOKE_WINDOW.as_secs() as i64
             {
@@ -7713,8 +7802,7 @@ fn context_menu(
         }
     }
     if !matches!(message.content, Content::Revoked) {
-        let preview = copyable_text(&message.content)
-            .unwrap_or_else(|| message.content.summary());
+        let preview = copyable_text(&message.content).unwrap_or_else(|| message.content.summary());
         for (raw_label, secs) in [
             ("Remind in 15 min", 15 * 60),
             ("Remind in 1 hour", 60 * 60),
@@ -9011,7 +9099,7 @@ fn content(
             );
             None
         }
-        Content::DisappearingTimer { .. } => {
+        Content::DisappearingTimer { .. } | Content::GroupMembers { .. } => {
             // Drawn as a centred system row by `bubble`, which returns before
             // the bubble is built. This arm only keeps the match exhaustive.
             None
@@ -10506,10 +10594,7 @@ fn picture(
         None => (width.min(PICTURE_WIDTH), PICTURE_HEIGHT),
     };
     if let Some(path) = &media.path {
-        let has_sticker_audio = matches!(
-            &message.content,
-            Content::Sticker { audio: Some(_), .. }
-        );
+        let has_sticker_audio = matches!(&message.content, Content::Sticker { audio: Some(_), .. });
         // Phones often leave a sticker's animated flag out, so a downloaded
         // file that says it moves is played as well.
         let sticker = sticker.map(|animated| animated || crate::ui::picker::moves(ui.ctx(), path));
@@ -11864,9 +11949,7 @@ fn view_once_masked_card(
         (None, MediaState::Failed(_)) => {
             crate::i18n::gettext(view.locale, "Download failed · Click to retry").into_owned()
         }
-        _ if detail.is_empty() => {
-            crate::i18n::gettext(view.locale, "Click to reveal").into_owned()
-        }
+        _ if detail.is_empty() => crate::i18n::gettext(view.locale, "Click to reveal").into_owned(),
         _ => format!(
             "{} · {detail}",
             crate::i18n::gettext(view.locale, "Click to reveal")
@@ -13531,6 +13614,7 @@ mod tests {
             mention_names: &mention_names,
             avatars: &avatars,
             contacts: &app.contacts,
+            member_labels: &app.member_labels,
             now: 0,
             animate: false,
             player: &app.player,

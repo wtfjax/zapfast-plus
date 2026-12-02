@@ -128,6 +128,16 @@ fn choosing(app: &mut App, ui: &mut egui::Ui) {
         );
     }
     ui.add_space(8.0);
+    if adding && let Some(draft) = app.new_group.as_mut() {
+        ui.checkbox(
+            &mut draft.share_history,
+            "Compartilhar mensagens recentes do grupo com quem for adicionado",
+        )
+        .on_hover_text(
+            "Igual ao WhatsApp: as últimas mensagens de texto vão junto. Só funciona se você for admin (ou o grupo permitir) e não vale para quem entra pelo link.",
+        );
+        ui.add_space(6.0);
+    }
     let ready = app.new_group.as_ref().is_some_and(|draft| {
         if adding {
             draft.can_add()

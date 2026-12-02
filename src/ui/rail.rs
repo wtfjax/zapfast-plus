@@ -269,29 +269,65 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                     } else {
                         palette.secondary
                     };
-                    if theme::icon_button(ui, Icon::CircleCheck, 18.0, status_color, palette.text, &status_tip).clicked() {
-                        app.actions.push(Action::ShowDialog(crate::model::Dialog::GbStatuses));
+                    if theme::icon_button(
+                        ui,
+                        Icon::CircleCheck,
+                        18.0,
+                        status_color,
+                        palette.text,
+                        &status_tip,
+                    )
+                    .clicked()
+                    {
+                        app.actions
+                            .push(Action::ShowDialog(crate::model::Dialog::GbStatuses));
                     }
                     ui.add_space(GAP);
                     let ghost_on = app.settings.gb.ghost_mode;
-                    let ghost_color = if ghost_on { palette.accent } else { palette.secondary };
+                    let ghost_color = if ghost_on {
+                        palette.accent
+                    } else {
+                        palette.secondary
+                    };
                     let ghost_tip = if ghost_on {
                         gettext(app.locale, "Ghost mode active (click to disable)")
                     } else {
                         gettext(app.locale, "Enable Ghost mode")
                     };
-                    if theme::icon_button(ui, Icon::ShieldOff, 18.0, ghost_color, palette.text, &ghost_tip).clicked() {
+                    if theme::icon_button(
+                        ui,
+                        Icon::ShieldOff,
+                        18.0,
+                        ghost_color,
+                        palette.text,
+                        &ghost_tip,
+                    )
+                    .clicked()
+                    {
                         app.actions.push(Action::GbToggleGhostMode);
                     }
                     ui.add_space(GAP);
                     let blur_on = app.settings.gb.privacy_blur_mode;
-                    let blur_color = if blur_on { palette.accent } else { palette.secondary };
+                    let blur_color = if blur_on {
+                        palette.accent
+                    } else {
+                        palette.secondary
+                    };
                     let blur_tip = if blur_on {
                         gettext(app.locale, "Privacy mode active (Ctrl+Shift+B)")
                     } else {
                         gettext(app.locale, "Enable screen privacy mode (Ctrl+Shift+B)")
                     };
-                    if theme::icon_button(ui, Icon::EyeOff, 18.0, blur_color, palette.text, &blur_tip).clicked() {
+                    if theme::icon_button(
+                        ui,
+                        Icon::EyeOff,
+                        18.0,
+                        blur_color,
+                        palette.text,
+                        &blur_tip,
+                    )
+                    .clicked()
+                    {
                         app.actions.push(Action::GbTogglePrivacyBlur);
                     }
                 });

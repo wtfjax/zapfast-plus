@@ -348,6 +348,7 @@ pub(crate) fn can_select(content: &Content) -> bool {
             | Content::Interactive { .. }
             | Content::Call { .. }
             | Content::DisappearingTimer { .. }
+            | Content::GroupMembers { .. }
     )
 }
 
@@ -714,6 +715,8 @@ pub struct App {
     pub sticker_pack_name: String,
     /// The picture being made into a sticker.
     pub sticker_draft: Option<crate::model::StickerDraft>,
+    /// A picked file the sticker creator is still reading.
+    pub sticker_loading: Option<crate::model::StickerLoad>,
     /// The staged picture being cropped, while the cropper is open.
     pub picture_edit: Option<crate::model::PictureEdit>,
     /// The staged picture whose size was asked for, and whose cropper that
@@ -1705,6 +1708,7 @@ impl App {
             sticker_preview: None,
             sticker_preview_pending: false,
             sticker_draft: None,
+            sticker_loading: None,
             picture_edit: None,
             picture_inspecting: None,
             picture_edit_followed: None,
@@ -2257,12 +2261,13 @@ impl App {
                     .then(|| self.wallpaper_image.ready())
                     .flatten()
             });
-        let doodle_tint = (color == egui::Color32::BLACK && self.palette.amoled_edges()).then(|| {
-            // Keep pure AMOLED black pitch-dark instead of washing it with grey
-            // doodles: draw only a whisper-faint tint of the theme's accent.
-            let [r, g, b, _] = self.palette.accent.to_srgba_unmultiplied();
-            egui::Color32::from_rgba_unmultiplied(r, g, b, 18)
-        });
+        let doodle_tint =
+            (color == egui::Color32::BLACK && self.palette.amoled_edges()).then(|| {
+                // Keep pure AMOLED black pitch-dark instead of washing it with grey
+                // doodles: draw only a whisper-faint tint of the theme's accent.
+                let [r, g, b, _] = self.palette.accent.to_srgba_unmultiplied();
+                egui::Color32::from_rgba_unmultiplied(r, g, b, 18)
+            });
         crate::wallpaper::Look {
             color,
             // Messages draws its conversations on a plain background.
@@ -4322,6 +4327,18 @@ impl App {
                     self.contacts.insert(contact.id.clone(), contact);
                 }
             }
+            Event::MemberLabels(labels) => {
+                for (chat, member, label) in labels {
+                    match label {
+                        Some(label) => {
+                            self.member_labels.insert((chat, member), label);
+                        }
+                        None => {
+                            self.member_labels.remove(&(chat, member));
+                        }
+                    }
+                }
+            }
             Event::Typing {
                 chat,
                 sender,
@@ -4618,8 +4635,7 @@ impl App {
                     .sticker_audio_wanted
                     .as_ref()
                     .is_some_and(|(c, m)| *c == chat && *m == message);
-                let open =
-                    !self.events_hidden && self.open_chat.as_deref() == Some(chat.as_str());
+                let open = !self.events_hidden && self.open_chat.as_deref() == Some(chat.as_str());
                 if let Some(audio) = self.sticker_audio_mut(&chat, &message) {
                     match result {
                         Ok(path) => {
@@ -4903,17 +4919,23 @@ impl App {
                     converting: false,
                     error: None,
                     created: None,
+                    sound: None,
+                    video_sound: true,
+                    playable: None,
+                    peaks: Vec::new(),
                 });
                 if live {
                     self.picker = None;
                     self.dialog = Some(Dialog::StickerMaker);
                 }
             }
+            Event::StickerLoading(load) => self.sticker_loading = Some(load),
             Event::StickerSourcePicked(result) => match result {
                 Ok(inspected) => {
+                    self.sticker_loading = None;
                     let trim_duration = inspected
                         .duration_secs
-                        .map(|d| d.clamp(1.0, 6.0))
+                        .map(|d| d.clamp(0.5, 30.0))
                         .unwrap_or(5.0);
                     self.sticker_draft = Some(crate::model::StickerDraft {
                         source: inspected.source,
@@ -4934,6 +4956,10 @@ impl App {
                         converting: false,
                         error: None,
                         created: None,
+                        sound: None,
+                        video_sound: true,
+                        playable: inspected.playable,
+                        peaks: inspected.peaks,
                     });
                     if live {
                         self.picker = None;
@@ -4941,6 +4967,7 @@ impl App {
                     }
                 }
                 Err(error) => {
+                    self.sticker_loading = None;
                     if let Some(draft) = self.sticker_draft.as_mut() {
                         draft.error = Some(error);
                     } else {
@@ -4949,7 +4976,18 @@ impl App {
                 }
             },
             Event::StickerCreated(result) => match result {
-                Ok((path, animated, bytes)) => {
+                Ok((path, animated, bytes, sound)) => {
+                    // A preview from before must not carry on as if it were this sticker's.
+                    if self
+                        .player
+                        .current()
+                        .is_some_and(|key| key.starts_with("sticker-maker"))
+                    {
+                        self.player.stop();
+                    }
+                    if self.video.message() == Some("sticker-maker-video") {
+                        self.video.stop();
+                    }
                     if let Some(draft) = self.sticker_draft.as_mut() {
                         draft.converting = false;
                         draft.error = None;
@@ -4958,12 +4996,30 @@ impl App {
                             animated,
                             bytes,
                             added_to_whatsapp: false,
+                            sound,
                         });
                     }
                 }
                 Err(error) => {
                     if let Some(draft) = self.sticker_draft.as_mut() {
                         draft.converting = false;
+                        draft.error = Some(error);
+                    } else {
+                        self.toast_error(error);
+                    }
+                }
+            },
+            Event::StickerSoundPicked(result) => match result {
+                Ok(choice) => {
+                    self.sticker_loading = None;
+                    if let Some(draft) = self.sticker_draft.as_mut() {
+                        draft.error = None;
+                        draft.sound = Some(choice);
+                    }
+                }
+                Err(error) => {
+                    self.sticker_loading = None;
+                    if let Some(draft) = self.sticker_draft.as_mut() {
                         draft.error = Some(error);
                     } else {
                         self.toast_error(error);
@@ -5082,11 +5138,14 @@ impl App {
                     published_at: None,
                 };
                 let changed = self.update.as_ref() != Some(&notice);
-                let dismissed = self.update_dismissed_version.as_deref()
-                    == Some(notice.version.as_str());
+                let dismissed =
+                    self.update_dismissed_version.as_deref() == Some(notice.version.as_str());
                 self.update = Some(notice.clone());
                 if changed {
-                    self.toast(format!("Nova versão do ZapFast Plus ({}) disponível", notice.version));
+                    self.toast(format!(
+                        "Nova versão do ZapFast Plus ({}) disponível",
+                        notice.version
+                    ));
                 }
                 if !dismissed && !self.show_update {
                     self.show_update = true;
@@ -5105,20 +5164,18 @@ impl App {
                 self.update_download =
                     crate::updates::DownloadState::Downloading { received, total };
             }
-            Event::UpdateDownloaded(result) => {
-                match result {
-                    Ok(prepared) => {
-                        self.update_download = crate::updates::DownloadState::Ready(prepared);
-                        if self.update_auto_install {
-                            self.actions.push(Action::InstallUpdate);
-                        }
-                    }
-                    Err(error) => {
-                        self.update_auto_install = false;
-                        self.update_download = crate::updates::DownloadState::Failed(error);
+            Event::UpdateDownloaded(result) => match result {
+                Ok(prepared) => {
+                    self.update_download = crate::updates::DownloadState::Ready(prepared);
+                    if self.update_auto_install {
+                        self.actions.push(Action::InstallUpdate);
                     }
                 }
-            }
+                Err(error) => {
+                    self.update_auto_install = false;
+                    self.update_download = crate::updates::DownloadState::Failed(error);
+                }
+            },
             Event::DistroUpdateDownloaded(result) => match result {
                 Ok(prepared) => {
                     self.update_distro_prepared = Some(prepared);
@@ -5401,6 +5458,7 @@ impl App {
                 self.chats.clear();
                 self.conversations.clear();
                 self.contacts.clear();
+                self.member_labels.clear();
                 self.avatars.clear();
                 self.starred.clear();
                 self.show_starred = false;
@@ -6398,8 +6456,7 @@ impl App {
             known.marked_unread = false;
             known.unread_mention = None;
         }
-        let suppress_receipts =
-            self.settings.gb.ghost_mode || self.settings.gb.hide_second_tick;
+        let suppress_receipts = self.settings.gb.ghost_mode || self.settings.gb.hide_second_tick;
         let receipts_allowed = self.account().settings.send_read_receipts && !suppress_receipts;
         let send_receipts = receipts_allowed && !self.settings.gb.read_receipts_on_reply;
         let defer_receipts = receipts_allowed && self.settings.gb.read_receipts_on_reply;
@@ -7538,8 +7595,10 @@ impl App {
                     == egui::Theme::Dark
             }
         };
-        let palette = self.settings.cached_palette().unwrap_or_else(|| {
-            match self.settings.theme {
+        let palette = self
+            .settings
+            .cached_palette()
+            .unwrap_or_else(|| match self.settings.theme {
                 ThemeChoice::Crimson => Palette::crimson(),
                 ThemeChoice::Messages => {
                     if dark {
@@ -7550,8 +7609,7 @@ impl App {
                 }
                 _ if dark => Palette::dark(),
                 _ => Palette::light(),
-            }
-        });
+            });
         if crate::theme::apply_text_rendering_change(ctx) {
             self.applied_dark = None;
         }
@@ -8971,7 +9029,9 @@ impl App {
                     }
                     self.toast("Conversa aberta pelo número");
                 } else {
-                    self.toast_error("Número inválido. Inclua DDI + DDD + número (ex.: 5511999998888).");
+                    self.toast_error(
+                        "Número inválido. Inclua DDI + DDD + número (ex.: 5511999998888).",
+                    );
                 }
             }
             Action::GbTranslateMessage {
@@ -9103,8 +9163,7 @@ impl App {
                         && !self.settings.gb.ghost_mode
                         && !self.settings.gb.hide_second_tick
                     {
-                        self.backend
-                            .send(Command::MarkStatusViewed { id, sender });
+                        self.backend.send(Command::MarkStatusViewed { id, sender });
                     }
                 }
             }
@@ -9123,10 +9182,10 @@ impl App {
                     self.settings.gb.chat_wallpapers.remove(&chat);
                     self.toast("Papel de parede da conversa restaurado para o padrão");
                 } else {
-                    self.settings.gb.chat_wallpapers.insert(
-                        chat,
-                        crate::gb::ChatWallpaper { color, image },
-                    );
+                    self.settings
+                        .gb
+                        .chat_wallpapers
+                        .insert(chat, crate::gb::ChatWallpaper { color, image });
                     self.toast("Papel de parede desta conversa atualizado");
                 }
                 self.mark_settings_dirty();
@@ -9185,7 +9244,8 @@ impl App {
             }
             Action::GbSendBroadcast => {
                 let text = self.gb.draft_broadcast_text.trim().to_owned();
-                let targets: Vec<ChatId> = self.gb.draft_broadcast_targets.iter().cloned().collect();
+                let targets: Vec<ChatId> =
+                    self.gb.draft_broadcast_targets.iter().cloned().collect();
                 if text.is_empty() || targets.is_empty() {
                     self.toast_error("Escolha ao menos uma conversa e digite a mensagem.");
                 } else {
@@ -9589,12 +9649,35 @@ impl App {
             Action::PickStickerSource(kind) => {
                 self.backend.send(Command::PickStickerSource(kind));
             }
+            Action::PickStickerSound => {
+                self.backend.send(Command::PickStickerSound);
+            }
             Action::CreateSticker => {
                 let cmd = self.sticker_draft.as_mut().map(|draft| {
                     draft.converting = true;
                     draft.error = None;
                     draft.created = None;
+                    let sound = match &draft.sound {
+                        Some(choice) => Some(crate::model::StickerSoundJob {
+                            path: choice.path.clone(),
+                            start: choice.start,
+                            length: Some(choice.length),
+                            optional: false,
+                        }),
+                        None if draft.kind == crate::model::StickerSourceKind::Video
+                            && draft.video_sound =>
+                        {
+                            Some(crate::model::StickerSoundJob {
+                                path: draft.source.clone(),
+                                start: draft.trim_start,
+                                length: Some(draft.trim_duration),
+                                optional: true,
+                            })
+                        }
+                        None => None,
+                    };
                     Command::CreateSticker {
+                        sound,
                         source: draft.source.clone(),
                         kind: draft.kind,
                         crop: draft.crop,
@@ -9622,6 +9705,7 @@ impl App {
                         quoting,
                     });
                     self.dialog = None;
+                    self.reset_sticker_maker();
                 }
             }
             Action::SyncStickers => {
@@ -9933,6 +10017,9 @@ impl App {
                 self.dialog = Some(dialog);
             }
             Action::CloseDialog => {
+                if matches!(self.dialog, Some(Dialog::StickerMaker)) {
+                    self.reset_sticker_maker();
+                }
                 if matches!(self.dialog, Some(Dialog::ExportChat { .. }))
                     && self.chat_export.is_some()
                 {
@@ -10659,8 +10746,12 @@ impl App {
                 };
                 draft.creating = true;
                 let members = draft.members.clone();
-                self.backend
-                    .send(Command::AddGroupMembers { chat, members });
+                let share_history = draft.share_history;
+                self.backend.send(Command::AddGroupMembers {
+                    chat,
+                    members,
+                    share_history,
+                });
             }
             Action::SetGroupPermission {
                 chat,
@@ -11626,7 +11717,13 @@ impl App {
     /// Shows the playing video's frames, stops it once its chat is left, and
     /// hands a video it cannot decode to the system player.
     fn tick_video(&mut self, ctx: &egui::Context) {
-        if self.video.message().is_some() && self.video_chat != self.open_chat {
+        // The sticker maker's preview belongs to no chat.
+        if self
+            .video
+            .message()
+            .is_some_and(|message| message != "sticker-maker-video")
+            && self.video_chat != self.open_chat
+        {
             self.video.stop();
         }
         // The viewer shows the open chat's media, and leaves with it.
@@ -11649,6 +11746,21 @@ impl App {
                 "This video opens in your system player",
             ));
             self.actions.push(Action::OpenFile(path));
+        }
+    }
+
+    /// Empties the sticker maker so it opens fresh, stopping its previews.
+    pub fn reset_sticker_maker(&mut self) {
+        self.sticker_draft = None;
+        if self.video.message() == Some("sticker-maker-video") {
+            self.video.stop();
+        }
+        if self
+            .player
+            .current()
+            .is_some_and(|key| key.starts_with("sticker-maker"))
+        {
+            self.player.stop();
         }
     }
 
@@ -13255,15 +13367,12 @@ impl App {
                         }
                     }
                     crate::gb::GbBgEvent::ChatWallpaperPicked { chat, path } => {
-                        let entry = self
-                            .settings
-                            .gb
-                            .chat_wallpapers
-                            .entry(chat)
-                            .or_insert(crate::gb::ChatWallpaper {
+                        let entry = self.settings.gb.chat_wallpapers.entry(chat).or_insert(
+                            crate::gb::ChatWallpaper {
                                 color: None,
                                 image: None,
-                            });
+                            },
+                        );
                         entry.image = Some(path);
                         self.mark_settings_dirty();
                         self.toast("Imagem de papel de parede aplicada nesta conversa");
@@ -13307,7 +13416,10 @@ impl App {
                             mentions: Vec::new(),
                             preview: None,
                         });
-                        self.toast(format!("Mensagem agendada enviada para {}", item.chat_label));
+                        self.toast(format!(
+                            "Mensagem agendada enviada para {}",
+                            item.chat_label
+                        ));
                     }
                 }
             }
@@ -24327,6 +24439,10 @@ mod tests {
                             converting: false,
                             error: None,
                             created: None,
+                            sound: None,
+                            video_sound: true,
+                            playable: None,
+                            peaks: Vec::new(),
                         });
                         Action::MakeSticker { send: true }
                     }
@@ -27428,19 +27544,20 @@ mod tests {
             }
         ));
 
-        let assert_flushes = |app: &mut App,
-                              commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
-                              label: &str,
-                              trigger: Box<dyn FnOnce(&mut App, &egui::Context)>| {
-            app.gb.pending_read_receipts.insert(chat.into());
-            trigger(app, &ctx);
-            let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
-            assert!(
-                sent.iter()
-                    .any(|c| matches!(c, Command::FlushDeferredReceipts(c_id) if c_id == chat)),
-                "{label}: expected Command::FlushDeferredReceipts, got {sent:?}"
-            );
-        };
+        let assert_flushes =
+            |app: &mut App,
+             commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
+             label: &str,
+             trigger: Box<dyn FnOnce(&mut App, &egui::Context)>| {
+                app.gb.pending_read_receipts.insert(chat.into());
+                trigger(app, &ctx);
+                let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+                assert!(
+                    sent.iter()
+                        .any(|c| matches!(c, Command::FlushDeferredReceipts(c_id) if c_id == chat)),
+                    "{label}: expected Command::FlushDeferredReceipts, got {sent:?}"
+                );
+            };
 
         // Text
         assert_flushes(

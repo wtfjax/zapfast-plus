@@ -3954,6 +3954,10 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     converting: false,
                     error: None,
                     created: None,
+                    sound: None,
+                    video_sound: true,
+                    playable: None,
+                    peaks: Vec::new(),
                 });
                 app.dialog = Some(Dialog::StickerMaker);
             }
@@ -11455,7 +11459,7 @@ mod tests {
         render(&mut app, &ctx);
         assert!(app.backend.take_demo_commands().iter().any(|command| matches!(
             command,
-            Command::AddGroupMembers { chat, members } if chat == FAMILY && members == &[DOROTHY.to_owned()]
+            Command::AddGroupMembers { chat, members, .. } if chat == FAMILY && members == &[DOROTHY.to_owned()]
         )));
         assert!(app.new_group.as_ref().is_some_and(|draft| draft.creating));
     }

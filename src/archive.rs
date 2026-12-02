@@ -170,6 +170,13 @@ CREATE TABLE IF NOT EXISTS contacts (
     full_name TEXT,
     push_name TEXT
 );
+CREATE TABLE IF NOT EXISTS member_labels (
+    chat TEXT NOT NULL,
+    member TEXT NOT NULL,
+    label TEXT NOT NULL,
+    at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (chat, member)
+);
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -1578,7 +1585,13 @@ impl Archive {
                     .as_ref()
                     .is_none_or(|content| !replaceable(content))
             })
-        } else if matches!(kept, Content::PhoneOnly { view_once: true, .. }) {
+        } else if matches!(
+            kept,
+            Content::PhoneOnly {
+                view_once: true,
+                ..
+            }
+        ) {
             copies.iter().find(|copy| {
                 copy.content
                     .as_ref()
@@ -2864,6 +2877,36 @@ impl Archive {
         Ok(Some(message))
     }
 
+    /// Files the label a member wears in a group (WhatsApp's member tag),
+    /// or clears it when `label` is empty. A change older than the one
+    /// already filed is ignored. Returns whether anything changed.
+    pub fn put_member_label(&self, chat: &str, member: &str, label: &str, at: i64) -> Result<bool> {
+        let label = label.trim();
+        if label.is_empty() {
+            let removed = self.connection.execute(
+                "DELETE FROM member_labels WHERE chat = ?1 AND member = ?2 AND at <= ?3",
+                params![chat, member, at],
+            )?;
+            return Ok(removed > 0);
+        }
+        let changed = self.connection.execute(
+            "INSERT INTO member_labels (chat, member, label, at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(chat, member) DO UPDATE SET label = excluded.label, at = excluded.at
+             WHERE excluded.at >= member_labels.at AND excluded.label != member_labels.label",
+            params![chat, member, label, at],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Every filed member label as `(chat, member, label)`.
+    pub fn member_labels(&self) -> Result<Vec<(String, String, String)>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT chat, member, label FROM member_labels")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect()
+    }
+
     pub fn upsert_contact(&self, contact: &Contact) -> Result<()> {
         self.connection.execute(
             "INSERT INTO contacts (id, full_name, first_name, push_name) VALUES (?1, ?2, ?3, ?4)
@@ -3019,7 +3062,7 @@ impl Archive {
     /// Clears all archived data during unlinking.
     pub fn clear(&self) -> Result<()> {
         self.connection.execute_batch(
-            "DELETE FROM poll_history; DELETE FROM poll_votes; DELETE FROM polls; DELETE FROM group_receipts; DELETE FROM messages; DELETE FROM stars; DELETE FROM motion_clips; DELETE FROM chats; DELETE FROM chat_removals; DELETE FROM message_removals; DELETE FROM pending_message_removals; DELETE FROM contacts; DELETE FROM meta; DELETE FROM lids; DELETE FROM drafts; DELETE FROM local_chat_labels; DELETE FROM local_labels; DELETE FROM removed_recent_stickers; DELETE FROM favorite_stickers; DELETE FROM favorites; DELETE FROM favorite_changes;",
+            "DELETE FROM poll_history; DELETE FROM poll_votes; DELETE FROM polls; DELETE FROM group_receipts; DELETE FROM messages; DELETE FROM stars; DELETE FROM motion_clips; DELETE FROM chats; DELETE FROM chat_removals; DELETE FROM message_removals; DELETE FROM pending_message_removals; DELETE FROM contacts; DELETE FROM member_labels; DELETE FROM meta; DELETE FROM lids; DELETE FROM drafts; DELETE FROM local_chat_labels; DELETE FROM local_labels; DELETE FROM removed_recent_stickers; DELETE FROM favorite_stickers; DELETE FROM favorites; DELETE FROM favorite_changes;",
         )
     }
 }
@@ -6346,7 +6389,11 @@ pub(crate) mod tests {
         let rows = archive.view_once_placeholders_with_raw().unwrap();
         assert_eq!(
             rows,
-            vec![(chat.to_owned(), "vo-raw".to_owned(), b"proto-bytes".to_vec())]
+            vec![(
+                chat.to_owned(),
+                "vo-raw".to_owned(),
+                b"proto-bytes".to_vec()
+            )]
         );
     }
 

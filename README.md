@@ -16,6 +16,44 @@
   <a href="https://discord.gg/8MnXbuKWaq"><strong>Join the ZapFast Plus Discord Server</strong></a> for support, bug reports, release notes, and community discussions (EN / PT / ES).
 </p>
 
+## ZapFast Plus com som (esta versão)
+
+Esta é uma versão do [ZapFast Plus](https://github.com/lucasapolinarioo/zapfast-plus)
+com figurinhas com som e outras melhorias. Ela não é oficial e não tem ligação
+com o ZapFast Plus, o ZapFast, o WhatsApp ou a Meta.
+
+### O que tem de diferente
+
+**Figurinhas com som**
+- Crie figurinhas com som no criador de figurinhas: escolha uma imagem, um GIF
+  ou um vídeo e junte um som (MP3, OGG, WAV, M4A ou o som de outro vídeo).
+- Corte o trecho do som numa linha do tempo com a forma de onda, ouça antes
+  de criar e use o som do próprio vídeo, se quiser.
+- Sons longos são comprimidos para caber no limite de 1 MB do WhatsApp.
+- O som fica guardado junto da figurinha: ela sai com som de qualquer lugar de
+  onde você mandar (Salvas, Recentes, pacotes ou reenviada de uma conversa).
+- Um ícone de carregando aparece enquanto a imagem, o vídeo ou o som escolhido
+  é preparado, e o Windows não abre mais janelas de terminal ao criar figurinhas.
+
+**Grupos**
+- A conversa mostra quando alguém entra, sai, é adicionado, é removido ou vira
+  admin (ou deixa de ser).
+- Ao adicionar pessoas, dá para compartilhar as mensagens recentes do grupo com
+  elas, como no WhatsApp do celular. Funciona para admins, ou se o grupo
+  permitir, e só para quem foi adicionado direto, não por link.
+
+**Atualizações**
+- A busca automática de atualizações está desligada. As versões do ZapFast Plus
+  original não têm as figurinhas com som e as apagariam ao instalar.
+
+### Como usar no Windows
+
+Compile com `cargo build --release` (precisa do Rust, do CMake e, no Windows,
+do [Strawberry Perl](https://strawberryperl.com)) e abra
+`target\release\zapfast.exe`.
+
+O restante deste documento é do ZapFast Plus original.
+
 ## Install on Arch Linux
 
 ```sh

@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -425,7 +425,7 @@ pub fn can_play_video() -> bool {
 fn ffmpeg_present() -> bool {
     static KNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *KNOWN.get_or_init(|| {
-        Command::new("ffmpeg")
+        crate::util::hidden_command("ffmpeg")
             .arg("-version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -894,7 +894,7 @@ fn decode_with_ffmpeg(path: &Path, limit: usize) -> Option<Decoded> {
     if !ffmpeg_present() {
         return None;
     }
-    let probe = Command::new("ffprobe")
+    let probe = crate::util::hidden_command("ffprobe")
         .args([
             "-v",
             "error",
@@ -919,7 +919,7 @@ fn decode_with_ffmpeg(path: &Path, limit: usize) -> Option<Decoded> {
     // Use even dimensions and preserve aspect ratio.
     let out_height = ((height as u64 * out_width as u64 / width as u64) as u32).max(2) & !1;
     let fps = 15u32;
-    let mut child = Command::new("ffmpeg")
+    let mut child = crate::util::hidden_command("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(path)
         .args([
@@ -1275,7 +1275,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zapfast-mp4-vfr-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
         let path = dir.join("variable.mp4");
-        let made = Command::new("ffmpeg")
+        let made = crate::util::hidden_command("ffmpeg")
             .args([
                 "-v",
                 "error",

@@ -2003,7 +2003,10 @@ mod tests {
         assert!(!Palette::dark().amoled_edges());
         assert!(!Palette::light().amoled_edges());
         let hover_ratio = contrast(crimson.on_accent, crimson.accent_hover);
-        assert!(hover_ratio >= 4.5, "hover contrast is only {hover_ratio:.2}:1");
+        assert!(
+            hover_ratio >= 4.5,
+            "hover contrast is only {hover_ratio:.2}:1"
+        );
     }
 
     /// Every colour ZapFast has can be set by name, including the chat

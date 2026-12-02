@@ -1335,6 +1335,459 @@ const MAKER_VIEW: f32 = 300.0;
 /// Full sticker creator: pick a static image, animated GIF/WebP, or video,
 /// adjust square crop (and trim range for videos), generate the 512x512 WebP,
 /// preview it live, and add it directly to the user's WhatsApp favorites.
+/// Player key for the sound heard in the sticker maker's preview.
+const STICKER_MAKER_SOUND: &str = "sticker-maker-preview";
+
+/// Video player key for the clip being cut in the sticker maker.
+const STICKER_MAKER_VIDEO: &str = "sticker-maker-video";
+
+/// What a drag on the trim timeline holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TrimGrab {
+    Start,
+    End,
+    Body,
+}
+
+/// What happened on a trim timeline this frame.
+#[derive(Default)]
+struct TrimChange {
+    /// The reader clicked here, in seconds: play from this point.
+    seek: Option<f32>,
+    /// The start moved, so a paused preview should show the new first frame.
+    moved_start: bool,
+}
+
+/// A waveform of `total` seconds with the chosen part between two green
+/// handles: drag a handle to change an end, drag the middle to move the
+/// part, click elsewhere to start the part there.
+#[allow(clippy::too_many_arguments)]
+fn trim_timeline(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    salt: &str,
+    total: f32,
+    start: &mut f32,
+    length: &mut f32,
+    min_len: f32,
+    max_len: f32,
+    peaks: &[f32],
+    playhead: Option<f32>,
+) -> TrimChange {
+    let total = total.max(0.1);
+    let max_len = max_len.min(total).max(0.1);
+    let min_len = min_len.min(max_len);
+    *length = length.max(min_len).min(max_len);
+    *start = start.max(0.0).min((total - *length).max(0.0));
+    let before = *start;
+    let mut change = TrimChange::default();
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click_and_drag());
+    let x_of = |t: f32| rect.left() + (t / total).clamp(0.0, 1.0) * rect.width();
+    let t_of = |x: f32| ((x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0) * total;
+    let id = ui.id().with(("sticker-trim", salt));
+    if response.drag_started()
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let (left, right) = (x_of(*start), x_of(*start + *length));
+        let grab = if (pos.x - left).abs() <= 10.0 {
+            TrimGrab::Start
+        } else if (pos.x - right).abs() <= 10.0 {
+            TrimGrab::End
+        } else {
+            if pos.x < left || pos.x > right {
+                *start = t_of(pos.x).min((total - *length).max(0.0));
+            }
+            TrimGrab::Body
+        };
+        ui.data_mut(|data| data.insert_temp(id, grab));
+    }
+    if response.dragged()
+        && let Some(grab) = ui.data(|data| data.get_temp::<TrimGrab>(id))
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let t = t_of(pos.x);
+        let end = *start + *length;
+        match grab {
+            TrimGrab::Start => {
+                let first = t.max((end - max_len).max(0.0)).min(end - min_len);
+                *length = end - first;
+                *start = first;
+            }
+            TrimGrab::End => {
+                let last = t.max(*start + min_len).min((*start + max_len).min(total));
+                *length = last - *start;
+            }
+            TrimGrab::Body => {
+                let step = response.drag_delta().x / rect.width().max(1.0) * total;
+                *start = (*start + step).max(0.0).min((total - *length).max(0.0));
+            }
+        }
+    }
+    if response.clicked()
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let t = t_of(pos.x);
+        if t < *start || t > *start + *length {
+            *start = t.min((total - *length).max(0.0));
+            change.seek = Some(*start);
+        } else {
+            change.seek = Some(t);
+        }
+    }
+    change.moved_start = (*start - before).abs() > f32::EPSILON;
+    let response = response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    let _ = response;
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(6), palette.surface_active);
+        let left = x_of(*start);
+        let right = x_of(*start + *length);
+        let middle = rect.center().y;
+        let height = rect.height() - 14.0;
+        if peaks.is_empty() {
+            painter.line_segment(
+                [
+                    pos2(rect.left() + 4.0, middle),
+                    pos2(rect.right() - 4.0, middle),
+                ],
+                Stroke::new(1.0, palette.dim),
+            );
+        } else {
+            let step = rect.width() / peaks.len() as f32;
+            for (index, peak) in peaks.iter().enumerate() {
+                let x = rect.left() + (index as f32 + 0.5) * step;
+                let half = (peak * height / 2.0).max(1.0);
+                let color = if x >= left && x <= right {
+                    palette.accent
+                } else {
+                    palette.dim
+                };
+                painter.line_segment(
+                    [pos2(x, middle - half), pos2(x, middle + half)],
+                    Stroke::new((step * 0.6).clamp(1.0, 3.0), color),
+                );
+            }
+        }
+        let shade = palette.shadow.gamma_multiply(1.4);
+        for outside in [
+            egui::Rect::from_min_max(rect.min, pos2(left, rect.max.y)),
+            egui::Rect::from_min_max(pos2(right, rect.min.y), rect.max),
+        ] {
+            if outside.width() > 0.5 {
+                painter.rect_filled(outside, 0.0, shade);
+            }
+        }
+        let chosen = egui::Rect::from_min_max(pos2(left, rect.min.y), pos2(right, rect.max.y));
+        painter.rect_stroke(
+            chosen,
+            CornerRadius::same(4),
+            Stroke::new(2.0, palette.accent),
+            egui::StrokeKind::Inside,
+        );
+        for x in [left, right] {
+            let handle = egui::Rect::from_center_size(pos2(x, middle), vec2(8.0, rect.height()));
+            painter.rect_filled(handle, CornerRadius::same(3), palette.accent);
+            painter.line_segment(
+                [pos2(x, middle - 8.0), pos2(x, middle + 8.0)],
+                Stroke::new(1.5, palette.on_accent),
+            );
+        }
+        if let Some(at) = playhead {
+            let x = x_of(at);
+            painter.line_segment(
+                [pos2(x, rect.min.y), pos2(x, rect.max.y)],
+                Stroke::new(2.0, palette.text),
+            );
+        }
+    }
+    ui.horizontal(|ui| {
+        theme::text(
+            ui,
+            format!(
+                "{:.1}s até {:.1}s · {:.1}s de {:.1}s",
+                *start,
+                *start + *length,
+                *length,
+                total
+            ),
+            theme::regular(12.0),
+            palette.secondary,
+        );
+    });
+    change
+}
+
+/// Plays and cuts the video in the sticker maker: the preview plays only the
+/// chosen part, again and again, with its sound.
+fn sticker_video_trim(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    draft: &mut crate::model::StickerDraft,
+    status: Option<&crate::video::Status>,
+) {
+    use crate::video::State;
+    let palette = app.palette;
+    let total = draft.duration_secs.unwrap_or(6.0).max(0.5);
+    let playing = status.is_some_and(|status| {
+        status.state == State::Playing || (status.state == State::Loading && app.video.is_active())
+    });
+    let mut toggle = false;
+    ui.horizontal(|ui| {
+        if let Some(_) = &draft.playable {
+            let (icon, label) = if playing {
+                (Icon::Pause, "Pausar")
+            } else {
+                (Icon::Play, "Tocar trecho")
+            };
+            if theme::soft_button(ui, &palette, Some(icon), label, !playing).clicked() {
+                toggle = true;
+            }
+        } else {
+            theme::text(
+                ui,
+                "Prévia indisponível para este vídeo; o corte funciona mesmo assim.",
+                theme::regular(12.0),
+                palette.dim,
+            );
+        }
+        theme::text(
+            ui,
+            "Arraste as alças verdes para escolher o trecho.",
+            theme::regular(12.0),
+            palette.secondary,
+        );
+    });
+    let playhead = status
+        .filter(|status| !status.total.is_zero())
+        .map(|status| status.position.as_secs_f32());
+    let change = trim_timeline(
+        ui,
+        &palette,
+        "video",
+        total,
+        &mut draft.trim_start,
+        &mut draft.trim_duration,
+        0.5,
+        total,
+        &draft.peaks,
+        playhead,
+    );
+    let Some(path) = draft.playable.clone() else {
+        return;
+    };
+    let length = status
+        .map(|status| status.total.as_secs_f32())
+        .filter(|length| *length > 0.0);
+    let start = draft.trim_start;
+    let end = draft.trim_start + draft.trim_duration;
+    if toggle {
+        if status.is_none() {
+            app.player.stop();
+            app.video.toggle(STICKER_MAKER_VIDEO, &path);
+        } else {
+            if !playing
+                && let (Some(length), Some(at)) = (length, playhead)
+                && (at < start || at >= end - 0.05)
+            {
+                app.video.seek(STICKER_MAKER_VIDEO, start / length);
+            }
+            app.player.stop();
+            app.video.toggle(STICKER_MAKER_VIDEO, &path);
+        }
+    }
+    if let Some(length) = length {
+        if let Some(at) = change.seek {
+            app.video.seek(STICKER_MAKER_VIDEO, at / length);
+        } else if change.moved_start && !playing {
+            app.video.seek(STICKER_MAKER_VIDEO, start / length);
+        } else if playing
+            && let Some(at) = playhead
+            && status.is_some_and(|status| status.state == State::Playing)
+            && (at < start - 0.3 || at >= end)
+        {
+            // Play the chosen part over and over, like the finished sticker.
+            app.video.seek(STICKER_MAKER_VIDEO, start / length);
+        }
+    }
+}
+
+/// Plays and cuts a sound picked for the sticker: the preview plays only the
+/// chosen part.
+fn sticker_sound_trim(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    sound: &mut crate::model::StickerSoundChoice,
+) {
+    use crate::audio::State;
+    let palette = app.palette;
+    let key = format!("{STICKER_MAKER_SOUND}-pick:{}", sound.preview.display());
+    let status = app.player.status(&key);
+    let loaded = !matches!(status.state, State::Idle);
+    let playing = matches!(status.state, State::Playing | State::Loading);
+    let total = if status.total.is_zero() {
+        sound
+            .duration_secs
+            .unwrap_or(sound.start + sound.length)
+            .max(0.5)
+    } else {
+        status.total.as_secs_f32()
+    };
+    let mut toggle = false;
+    ui.horizontal(|ui| {
+        let (icon, label) = if playing {
+            (Icon::Pause, "Pausar")
+        } else {
+            (Icon::Play, "Ouvir trecho")
+        };
+        if theme::soft_button(ui, &palette, Some(icon), label, !playing).clicked() {
+            toggle = true;
+        }
+        theme::text(
+            ui,
+            "Arraste as alças para escolher a parte do som.",
+            theme::regular(12.0),
+            palette.secondary,
+        );
+    });
+    let playhead = loaded.then(|| status.position.as_secs_f32());
+    let change = trim_timeline(
+        ui,
+        &palette,
+        "sound",
+        total,
+        &mut sound.start,
+        &mut sound.length,
+        0.5,
+        300.0,
+        &sound.peaks,
+        playhead,
+    );
+    let start = sound.start;
+    let end = sound.start + sound.length;
+    let play_from = |app: &mut App, at: f32| {
+        app.video.stop();
+        if let Err(error) = app
+            .player
+            .seek(&key, &sound.preview, (at / total).clamp(0.0, 1.0))
+        {
+            log::warn!("sticker sound preview: {error}");
+        }
+    };
+    if toggle {
+        if playing {
+            let _ = app.player.toggle(&key, &sound.preview);
+        } else {
+            play_from(app, start);
+        }
+    } else if let Some(at) = change.seek {
+        play_from(app, at);
+    } else if matches!(status.state, State::Playing) {
+        let at = status.position.as_secs_f32();
+        if at >= end {
+            let _ = app.player.toggle(&key, &sound.preview);
+        } else if at < start - 0.3 {
+            play_from(app, start);
+        }
+    }
+    if playing {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+    }
+}
+
+/// The sticker maker's sound controls: a video's own sound, or a picked
+/// audio file trimmed to the part that should play.
+fn sticker_sound_editor(app: &mut App, ui: &mut egui::Ui, draft: &mut crate::model::StickerDraft) {
+    use crate::model::StickerSourceKind;
+    let palette = app.palette;
+    let busy = draft.converting;
+    Frame::new()
+        .fill(palette.surface)
+        .stroke(Stroke::new(1.0, palette.outline))
+        .corner_radius(CornerRadius::same(theme::RADIUS))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                theme::text(ui, "Som da figurinha", theme::semibold(13.0), palette.text);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if draft.sound.is_some() {
+                        if theme::soft_button(ui, &palette, None, "Remover som", false).clicked()
+                            && !busy
+                        {
+                            draft.sound = None;
+                            if app
+                                .player
+                                .current()
+                                .is_some_and(|key| key.starts_with("sticker-maker"))
+                            {
+                                app.player.stop();
+                            }
+                        }
+                    }
+                    let pick = if draft.sound.is_some() {
+                        "Trocar som"
+                    } else {
+                        "Escolher som…"
+                    };
+                    if theme::soft_button(
+                        ui,
+                        &palette,
+                        Some(Icon::Play),
+                        pick,
+                        draft.sound.is_none(),
+                    )
+                    .on_hover_text("MP3, OGG, WAV, M4A ou o som de um vídeo")
+                    .clicked()
+                        && !busy
+                    {
+                        app.actions.push(Action::PickStickerSound);
+                    }
+                });
+            });
+            if app.sticker_loading == Some(crate::model::StickerLoad::Sound) {
+                ui.horizontal(|ui| {
+                    theme::spinner(ui, 16.0, palette.accent);
+                    theme::text(
+                        ui,
+                        "Carregando som…",
+                        theme::medium(12.5),
+                        palette.secondary,
+                    );
+                });
+                return;
+            }
+            match draft.sound.as_mut() {
+                Some(sound) => {
+                    theme::text(ui, &sound.name, theme::regular(12.5), palette.secondary);
+                    sticker_sound_trim(app, ui, sound);
+                }
+                None if draft.kind == StickerSourceKind::Video => {
+                    ui.horizontal(|ui| {
+                        super::widgets::switch(ui, &palette, &mut draft.video_sound);
+                        theme::text(
+                            ui,
+                            "Usar o som do próprio vídeo",
+                            theme::regular(13.0),
+                            palette.text,
+                        );
+                    });
+                }
+                None => {
+                    theme::text(
+                        ui,
+                        "Sem som. Escolha um áudio para a figurinha tocar quando abrirem.",
+                        theme::regular(12.5),
+                        palette.dim,
+                    );
+                }
+            }
+        });
+    ui.add_space(6.0);
+}
+
 fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
     use crate::i18n::gettext;
     use crate::model::StickerSourceKind;
@@ -1384,7 +1837,54 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
             app.actions
                 .push(Action::PickStickerSource(StickerSourceKind::Video));
         }
+        if let Some(kind) = active_kind {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::soft_button(ui, &palette, None, "Remover", false)
+                    .on_hover_text("Tirar este arquivo e começar de novo")
+                    .clicked()
+                {
+                    app.reset_sticker_maker();
+                }
+                if theme::soft_button(ui, &palette, None, "Trocar arquivo", false)
+                    .on_hover_text("Escolher outro arquivo do mesmo tipo")
+                    .clicked()
+                {
+                    app.actions.push(Action::PickStickerSource(kind));
+                }
+            });
+        }
     });
+    if app.sticker_loading == Some(crate::model::StickerLoad::Source) {
+        ui.add_space(12.0);
+        Frame::new()
+            .fill(palette.surface)
+            .stroke(Stroke::new(1.0, palette.outline))
+            .corner_radius(CornerRadius::same(theme::RADIUS))
+            .inner_margin(Margin::same(22))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    theme::spinner(ui, 34.0, palette.accent);
+                    ui.add_space(10.0);
+                    theme::text(
+                        ui,
+                        "Carregando arquivo…",
+                        theme::semibold(15.0),
+                        palette.text,
+                    );
+                    ui.add_space(4.0);
+                    theme::paragraph(
+                        ui,
+                        "Preparando a prévia. Vídeos grandes podem levar alguns segundos.",
+                        theme::regular(13.0),
+                        palette.secondary,
+                    );
+                });
+            });
+        ui.add_space(8.0);
+        cancel_row(app, ui);
+        return;
+    }
 
     let Some(mut draft) = app.sticker_draft.clone() else {
         ui.add_space(12.0);
@@ -1426,8 +1926,7 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
     // Stage 3: sticker created — show live preview + "Add to WhatsApp".
     if let Some(created) = draft.created.clone() {
         ui.add_space(6.0);
-        let (area, _) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 240.0), Sense::hover());
+        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 240.0), Sense::hover());
         if ui.is_rect_visible(area) {
             ui.painter()
                 .rect_filled(area, CornerRadius::same(theme::RADIUS), palette.surface);
@@ -1477,6 +1976,30 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
                 palette.secondary,
             );
         });
+        if let Some(sound) = created.sound.clone() {
+            ui.horizontal(|ui| {
+                let key = format!("{STICKER_MAKER_SOUND}:{}", sound.display());
+                let playing = app.player.is_playing() && app.player.current() == Some(key.as_str());
+                let (icon, label) = if playing {
+                    (Icon::Pause, "Pausar som")
+                } else {
+                    (Icon::Play, "Ouvir som")
+                };
+                if theme::soft_button(ui, &palette, Some(icon), label, false).clicked() {
+                    app.video.stop();
+                    app.actions.push(Action::PlayStickerAudio {
+                        message: key,
+                        path: sound,
+                    });
+                }
+                theme::text(
+                    ui,
+                    "Figurinha com som: o som vai junto quando você enviar.",
+                    theme::medium(12.5),
+                    palette.accent,
+                );
+            });
+        }
         if created.added_to_whatsapp {
             theme::text(
                 ui,
@@ -1490,8 +2013,14 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
         let mut back_to_edit = false;
         let mut reset_draft = false;
         ui.horizontal(|ui| {
-            if theme::soft_button(ui, &palette, Some(Icon::ArrowLeft), &gettext(locale, "Edit"), false)
-                .clicked()
+            if theme::soft_button(
+                ui,
+                &palette,
+                Some(Icon::ArrowLeft),
+                &gettext(locale, "Edit"),
+                false,
+            )
+            .clicked()
             {
                 back_to_edit = true;
             }
@@ -1522,8 +2051,14 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
                         .push(Action::AddCreatedStickerToWhatsApp(created.path.clone()));
                 }
                 if can_send
-                    && theme::soft_button(ui, &palette, Some(Icon::Send), &gettext(locale, "Send"), false)
-                        .clicked()
+                    && theme::soft_button(
+                        ui,
+                        &palette,
+                        Some(Icon::Send),
+                        &gettext(locale, "Send"),
+                        false,
+                    )
+                    .clicked()
                 {
                     app.actions
                         .push(Action::SendCreatedSticker(created.path.clone()));
@@ -1540,10 +2075,20 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
     }
 
     // Stage 2: interactive crop, video trim, transparency, emojis, and create button.
+    let video_status = match (&draft.playable, draft.kind) {
+        (Some(_), StickerSourceKind::Video) => {
+            app.video.saw(STICKER_MAKER_VIDEO);
+            app.video.status(STICKER_MAKER_VIDEO)
+        }
+        _ => None,
+    };
+    let video_frame = video_status
+        .as_ref()
+        .and_then(|status| status.frame.clone());
     let (area, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), MAKER_VIEW), Sense::drag());
-    let scale = (area.width() / draft.width.max(1) as f32)
-        .min(area.height() / draft.height.max(1) as f32);
+    let scale =
+        (area.width() / draft.width.max(1) as f32).min(area.height() / draft.height.max(1) as f32);
     let picture = egui::Rect::from_center_size(
         area.center(),
         vec2(draft.width as f32 * scale, draft.height as f32 * scale),
@@ -1576,6 +2121,13 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
                         .paint_at(ui, picture);
                 }
             }
+        } else if let Some(frame) = video_frame.as_ref() {
+            ui.painter().image(
+                frame.id(),
+                picture,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
         } else {
             super::widgets::file_image(ui, &draft.preview)
                 .fit_to_exact_size(picture.size())
@@ -1616,7 +2168,12 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
     let smallest = (largest / 8).max(1);
     let mut side = draft.crop.side;
     ui.horizontal(|ui| {
-        theme::text(ui, gettext(locale, "Crop"), theme::regular(13.0), palette.secondary);
+        theme::text(
+            ui,
+            gettext(locale, "Crop"),
+            theme::regular(13.0),
+            palette.secondary,
+        );
         ui.spacing_mut().slider_width = ui.available_width() - 8.0;
         ui.add(egui::Slider::new(&mut side, smallest..=largest).show_value(false));
     });
@@ -1625,43 +2182,7 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
     }
 
     if draft.kind == StickerSourceKind::Video {
-        let total = draft.duration_secs.unwrap_or(6.0).max(1.0);
-        let max_dur = total.min(6.0);
-        draft.trim_duration = draft.trim_duration.clamp(1.0_f32.min(max_dur), max_dur);
-        let max_start = (total - draft.trim_duration).max(0.0);
-        draft.trim_start = draft.trim_start.clamp(0.0, max_start);
-        if max_start > 0.1 {
-            ui.horizontal(|ui| {
-                theme::text(
-                    ui,
-                    gettext(locale, "Start ({s}s)")
-                        .replace("{s}", &format!("{:.1}", draft.trim_start)),
-                    theme::regular(12.5),
-                    palette.secondary,
-                );
-                ui.spacing_mut().slider_width = ui.available_width() - 8.0;
-                ui.add(
-                    egui::Slider::new(&mut draft.trim_start, 0.0..=max_start)
-                        .show_value(false),
-                );
-            });
-        }
-        if max_dur > 1.0 {
-            ui.horizontal(|ui| {
-                theme::text(
-                    ui,
-                    gettext(locale, "Duration ({s}s)")
-                        .replace("{s}", &format!("{:.1}", draft.trim_duration)),
-                    theme::regular(12.5),
-                    palette.secondary,
-                );
-                ui.spacing_mut().slider_width = ui.available_width() - 8.0;
-                ui.add(
-                    egui::Slider::new(&mut draft.trim_duration, 1.0..=max_dur)
-                        .show_value(false),
-                );
-            });
-        }
+        sticker_video_trim(app, ui, &mut draft, video_status.as_ref());
     }
 
     if draft.transparent && draft.kind != StickerSourceKind::Video {
@@ -1676,6 +2197,8 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
         });
     }
 
+    sticker_sound_editor(app, ui, &mut draft);
+
     Frame::new()
         .fill(palette.surface)
         .corner_radius(CornerRadius::same(theme::RADIUS))
@@ -1685,12 +2208,9 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
                 egui::TextEdit::singleline(&mut draft.emojis)
                     .id(egui::Id::new("sticker-maker-emojis"))
                     .hint_text(
-                        egui::RichText::new(gettext(
-                            locale,
-                            "Sticker emojis, e.g. 😂 ❤️ 🔥",
-                        ))
-                        .color(palette.dim)
-                        .font(theme::regular(13.0)),
+                        egui::RichText::new(gettext(locale, "Sticker emojis, e.g. 😂 ❤️ 🔥"))
+                            .color(palette.dim)
+                            .font(theme::regular(13.0)),
                     )
                     .font(theme::regular(13.0))
                     .text_color(palette.text)

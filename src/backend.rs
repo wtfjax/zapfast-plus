@@ -715,7 +715,12 @@ pub enum Command {
     AddGroupMembers {
         chat: ChatId,
         members: Vec<ChatId>,
+        /// Also send them the group's recent text messages, as WhatsApp's
+        /// "share recent messages" does.
+        share_history: bool,
     },
+    /// How sharing recent messages with new members went, to tell the user.
+    GroupHistoryShared(String),
     /// Changes one of a group's permissions, for its admins: `members`
     /// true lets every member (for approval, turns it on).
     SetGroupPermission {
@@ -1220,6 +1225,8 @@ pub enum Command {
     PickStickerSource(crate::model::StickerSourceKind),
     /// Internal result of picking/inspecting a sticker source file.
     StickerSourcePicked(Result<crate::model::StickerSourceInspection, String>),
+    /// Internal: a file was picked for the sticker creator and is being read.
+    StickerLoading(crate::model::StickerLoad),
     /// Converts the drafted static/animated/video media into a 512x512 WebP.
     CreateSticker {
         source: PathBuf,
@@ -1229,9 +1236,14 @@ pub enum Command {
         trim_start: f32,
         trim_duration: f32,
         emojis: Vec<String>,
+        sound: Option<crate::model::StickerSoundJob>,
     },
     /// Internal result of `CreateSticker`.
-    StickerCreated(Result<(PathBuf, bool, usize), String>),
+    StickerCreated(Result<(PathBuf, bool, usize, Option<PathBuf>), String>),
+    /// Opens a file dialog for a sticker's sound.
+    PickStickerSound,
+    /// Internal result of picking a sticker's sound.
+    StickerSoundPicked(Result<crate::model::StickerSoundChoice, String>),
     /// Saves a newly created sticker into WhatsApp favorites and syncs it.
     AddCreatedStickerToWhatsApp(PathBuf),
     /// Forces a full sticker sync with the linked phone (favorites + recent + chat stickers).
@@ -1409,6 +1421,8 @@ pub enum Event {
         message: Box<Message>,
     },
     Contacts(Vec<Contact>),
+    /// Member labels in groups as `(chat, member, label)`; `None` clears one.
+    MemberLabels(Vec<(ChatId, String, Option<String>)>),
     /// Message search results with their query, newest first.
     SearchHits {
         query: String,
@@ -1669,8 +1683,12 @@ pub enum Event {
     UpdateInstalling(Result<(), String>),
     /// Inspected static/animated/video source ready in the sticker creator.
     StickerSourcePicked(Result<crate::model::StickerSourceInspection, String>),
+    /// A picked file is being read for the sticker creator.
+    StickerLoading(crate::model::StickerLoad),
     /// Created 512x512 WebP sticker ready to preview and add to WhatsApp.
-    StickerCreated(Result<(PathBuf, bool, usize), String>),
+    StickerCreated(Result<(PathBuf, bool, usize, Option<PathBuf>), String>),
+    /// A sound file picked for the sticker being made, with its length.
+    StickerSoundPicked(Result<crate::model::StickerSoundChoice, String>),
     /// Confirms that a created sticker was added to WhatsApp favorites.
     StickerAddedToWhatsApp(PathBuf),
     /// Whether a full sticker sync with WhatsApp is currently running.

@@ -11,10 +11,13 @@ use crate::model::{StickerCrop, StickerSourceInspection, StickerSourceKind};
 pub const SIDE: u32 = 512;
 /// WhatsApp rejects still stickers larger than this.
 const LIMIT: usize = 100 * 1024;
-/// WhatsApp rejects animated stickers larger than this.
-const ANIMATED_LIMIT: usize = 500 * 1024;
-/// Maximum animated sticker duration in milliseconds.
-const MAX_ANIMATED_MS: u64 = 6_000;
+/// WhatsApp's servers refuse animated stickers heavier than 1 MB (HTTP 413),
+/// so longer clips lose frames and quality until they fit.
+const ANIMATED_LIMIT: usize = 980_000;
+/// Longest animation read from a GIF or WebP, in milliseconds.
+const MAX_ANIMATED_MS: u64 = 120_000;
+/// Most frames read from a GIF or WebP.
+const MAX_ANIMATED_FRAMES: usize = 1_200;
 
 /// A picture's size and whether it has any transparent pixel.
 pub fn inspect(bytes: &[u8]) -> Result<(u32, u32, bool), String> {
@@ -44,7 +47,8 @@ pub fn inspect_media(
         return inspect_video(source, cache_dir);
     }
 
-    let bytes = std::fs::read(source).map_err(|error| format!("Não foi possível ler o arquivo: {error}"))?;
+    let bytes = std::fs::read(source)
+        .map_err(|error| format!("Não foi possível ler o arquivo: {error}"))?;
     let (width, height, transparent) = inspect(&bytes)?;
     let animated = is_animated_image(&bytes, &ext);
     let kind = if animated {
@@ -60,6 +64,8 @@ pub fn inspect_media(
         height,
         transparent,
         duration_secs: None,
+        playable: None,
+        peaks: Vec::new(),
     })
 }
 
@@ -91,13 +97,16 @@ fn inspect_video(source: &Path, cache_dir: &Path) -> Result<StickerSourceInspect
             h.update(meta.len().to_le_bytes());
         }
         let digest = h.finalize();
-        digest[..8].iter().map(|b| format!("{b:02x}")).collect::<String>()
+        digest[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
     };
     let preview_path = cache_dir.join(format!("video-preview-{hash}.png"));
 
     if ffmpeg_available() {
         let duration = probe_video_duration_ffmpeg(source).unwrap_or(6.0).max(0.5);
-        let status = std::process::Command::new("ffmpeg")
+        let status = crate::util::hidden_command("ffmpeg")
             .args(["-y", "-v", "error", "-ss", "0", "-i"])
             .arg(source)
             .args(["-frames:v", "1", "-f", "image2"])
@@ -107,6 +116,9 @@ fn inspect_video(source: &Path, cache_dir: &Path) -> Result<StickerSourceInspect
         if status.success() && preview_path.is_file() {
             let png = std::fs::read(&preview_path).map_err(|error| error.to_string())?;
             let (width, height, _) = inspect(&png)?;
+            let playable = cache_dir.join(format!("video-play-v2-{hash}.mp4"));
+            let playable =
+                (playable.is_file() || playable_copy(source, &playable)).then_some(playable);
             return Ok(StickerSourceInspection {
                 source: source.to_path_buf(),
                 preview: preview_path,
@@ -115,13 +127,15 @@ fn inspect_video(source: &Path, cache_dir: &Path) -> Result<StickerSourceInspect
                 height,
                 transparent: false,
                 duration_secs: Some(duration),
+                playable,
+                peaks: peaks(source, PEAKS),
             });
         }
     }
 
     // In-process H.264 MP4 fallback (works on Windows/macOS/Linux without ffmpeg).
-    let bytes = std::fs::read(source)
-        .map_err(|error| format!("Não foi possível ler o vídeo: {error}"))?;
+    let bytes =
+        std::fs::read(source).map_err(|error| format!("Não foi possível ler o vídeo: {error}"))?;
     if let Some(poster) = crate::animation::poster(&bytes) {
         let width = poster.width.max(1);
         let height = poster.height.max(1);
@@ -138,6 +152,8 @@ fn inspect_video(source: &Path, cache_dir: &Path) -> Result<StickerSourceInspect
                 height: ph.max(height),
                 transparent: false,
                 duration_secs: Some(duration),
+                playable: Some(source.to_path_buf()),
+                peaks: Vec::new(),
             });
         }
     }
@@ -149,7 +165,7 @@ fn inspect_video(source: &Path, cache_dir: &Path) -> Result<StickerSourceInspect
 }
 
 fn ffmpeg_available() -> bool {
-    std::process::Command::new("ffmpeg")
+    crate::util::hidden_command("ffmpeg")
         .arg("-version")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -158,7 +174,7 @@ fn ffmpeg_available() -> bool {
 }
 
 fn probe_video_duration_ffmpeg(source: &Path) -> Option<f32> {
-    let out = std::process::Command::new("ffmpeg")
+    let out = crate::util::hidden_command("ffmpeg")
         .arg("-i")
         .arg(source)
         .output()
@@ -178,6 +194,231 @@ fn probe_video_duration_ffmpeg(source: &Path) -> Option<f32> {
         }
     }
     None
+}
+
+/// Bars drawn in the sticker maker's timeline.
+const PEAKS: usize = 240;
+/// Longest stretch of a file the sticker maker previews, in seconds.
+const PREVIEW_SECS: u32 = 600;
+
+/// Writes a small H.264/AAC MP4 of a video for the built-in player.
+fn playable_copy(source: &Path, out: &Path) -> bool {
+    let ok = crate::util::hidden_command("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(source)
+        .args(["-t", &PREVIEW_SECS.to_string()])
+        .args([
+            "-vf",
+            "scale='min(360,iw)':-2,fps=24",
+            "-c:v",
+            "libx264",
+            "-profile:v",
+            "baseline",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "30",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-ac",
+            "2",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(out)
+        .status()
+        .is_ok_and(|status| status.success());
+    if !ok {
+        let _ = std::fs::remove_file(out);
+    }
+    ok && out.is_file()
+}
+
+/// Loudness of a file's sound in `buckets` steps from start to end, 0 to 1;
+/// empty when it has no sound.
+pub fn peaks(source: &Path, buckets: usize) -> Vec<f32> {
+    let Ok(output) = crate::util::hidden_command("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(source)
+        .args(["-t", &PREVIEW_SECS.to_string()])
+        .args(["-vn", "-ac", "1", "-ar", "2000", "-f", "s16le", "pipe:1"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let samples: Vec<f32> = output
+        .stdout
+        .chunks_exact(2)
+        .map(|pair| (i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0).abs())
+        .collect();
+    if samples.is_empty() || buckets == 0 {
+        return Vec::new();
+    }
+    let size = samples.len().div_ceil(buckets).max(1);
+    let mut bars: Vec<f32> = samples
+        .chunks(size)
+        .map(|chunk| chunk.iter().copied().fold(0.0, f32::max))
+        .collect();
+    let loudest = bars.iter().copied().fold(0.0, f32::max);
+    if loudest > 0.0 {
+        for bar in &mut bars {
+            *bar /= loudest;
+        }
+    }
+    bars
+}
+
+/// Reads a sound picked for a sticker: its length, a playable Ogg/Opus copy
+/// and its loudness, so the part that should play can be chosen by ear.
+pub fn inspect_sound(
+    source: &Path,
+    cache_dir: &Path,
+) -> Result<crate::model::StickerSoundChoice, String> {
+    let duration = sound_duration(source)?;
+    std::fs::create_dir_all(cache_dir).map_err(|error| error.to_string())?;
+    let hash = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(source.to_string_lossy().as_bytes());
+        if let Ok(meta) = std::fs::metadata(source) {
+            h.update(meta.len().to_le_bytes());
+        }
+        let digest = h.finalize();
+        digest[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let preview = cache_dir.join(format!("sound-preview-{hash}.ogg"));
+    if !preview.is_file() {
+        let output = crate::util::hidden_command("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(source)
+            .args(["-t", &PREVIEW_SECS.to_string()])
+            .args([
+                "-vn", "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "32000", "-f", "ogg",
+            ])
+            .arg(&preview)
+            .output()
+            .map_err(|error| format!("Erro ao executar ffmpeg: {error}"))?;
+        if !output.status.success() || !preview.is_file() {
+            let _ = std::fs::remove_file(&preview);
+            return Err("Esse arquivo não tem som que dê pra usar.".to_owned());
+        }
+    }
+    let name = source
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let length = duration.map_or(10.0, |total| total.clamp(0.5, 15.0));
+    Ok(crate::model::StickerSoundChoice {
+        path: source.to_path_buf(),
+        name,
+        duration_secs: duration,
+        peaks: peaks(&preview, PEAKS),
+        preview,
+        start: 0.0,
+        length,
+    })
+}
+
+/// WhatsApp refuses a sticker sound heavier than this.
+const MAX_SOUND_BYTES: u64 = 1_000_000;
+
+/// Length in seconds of an audio or video file, read with ffmpeg.
+pub fn sound_duration(source: &Path) -> Result<Option<f32>, String> {
+    if !ffmpeg_available() {
+        return Err("Para figurinha com som é preciso ter o ffmpeg instalado.".to_owned());
+    }
+    Ok(probe_video_duration_ffmpeg(source))
+}
+
+/// Turns part of an audio or video file into the mono Ogg/Opus clip WhatsApp
+/// plays with a sticker, sized to stay under 1 MB. Returns its length in
+/// whole seconds, or `None` when the file has no sound at all.
+pub fn make_sound(
+    source: &Path,
+    start: f32,
+    length: Option<f32>,
+    out: &Path,
+) -> Result<Option<u32>, String> {
+    if !ffmpeg_available() {
+        return Err("Para figurinha com som é preciso ter o ffmpeg instalado.".to_owned());
+    }
+    let total = probe_video_duration_ffmpeg(source);
+    let length = match (length, total) {
+        (Some(length), Some(total)) => length.min((total - start).max(0.1)),
+        (Some(length), None) => length,
+        (None, Some(total)) => (total - start).max(0.1),
+        (None, None) => 60.0,
+    }
+    .max(0.1);
+    // Same budget as WhatsApp Web: 12 to 32 kbit/s, whatever keeps it under 1 MB.
+    let bitrate = ((0.9 * MAX_SOUND_BYTES as f32 * 8.0) / length).clamp(12_000.0, 32_000.0) as u32;
+    if bitrate as f32 / 8.0 * length > 0.97 * MAX_SOUND_BYTES as f32 {
+        return Err(format!(
+            "Com {length:.0} s o som não cabe em 1 MB, o limite do WhatsApp. Use um trecho menor."
+        ));
+    }
+    let _ = std::fs::remove_file(out);
+    let output = crate::util::hidden_command("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-ss"])
+        .arg(format!("{start:.3}"))
+        .arg("-t")
+        .arg(format!("{length:.3}"))
+        .arg("-i")
+        .arg(source)
+        .args([
+            "-vn",
+            "-sn",
+            "-dn",
+            "-map_metadata",
+            "-1",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "-c:a",
+            "libopus",
+            "-application",
+            "voip",
+            "-vbr",
+            "on",
+            "-b:a",
+        ])
+        .arg(bitrate.to_string())
+        .args(["-f", "ogg"])
+        .arg(out)
+        .output()
+        .map_err(|error| format!("Erro ao executar ffmpeg: {error}"))?;
+    let made = std::fs::metadata(out).map(|meta| meta.len()).unwrap_or(0);
+    if !output.status.success() || made == 0 {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let _ = std::fs::remove_file(out);
+        if stderr.contains("does not contain any stream")
+            || stderr.contains("matches no streams")
+            || stderr.contains("Output file is empty")
+            || (output.status.success() && made == 0)
+        {
+            return Ok(None);
+        }
+        return Err(format!(
+            "Não foi possível converter o som: {}",
+            stderr.lines().last().unwrap_or("erro desconhecido")
+        ));
+    }
+    if made > MAX_SOUND_BYTES {
+        let _ = std::fs::remove_file(out);
+        return Err(format!(
+            "O som ficou com {} KB e o WhatsApp aceita até 1000 KB. Use um trecho menor.",
+            made / 1000
+        ));
+    }
+    Ok(Some((length.ceil() as u32).max(1)))
 }
 
 /// Makes a still sticker from image bytes. Without `transparent`, see-through areas become white.
@@ -237,7 +478,11 @@ fn attach_metadata(webp: &[u8], emojis: &[String]) -> Vec<u8> {
     crate::sticker_meta::write(webp, &info).unwrap_or_else(|| webp.to_vec())
 }
 
-fn crop_and_scale(picture: &image::RgbaImage, crop: StickerCrop, transparent: bool) -> image::RgbaImage {
+fn crop_and_scale(
+    picture: &image::RgbaImage,
+    crop: StickerCrop,
+    transparent: bool,
+) -> image::RgbaImage {
     let crop = crop.clamped(picture.width(), picture.height());
     let square =
         image::imageops::crop_imm(picture, crop.x, crop.y, crop.side, crop.side).to_image();
@@ -270,7 +515,7 @@ fn decode_animated_image(bytes: &[u8]) -> Result<Vec<(image::RgbaImage, u32)>, S
             let delay = if den == 0 { 100 } else { (num / den).max(20) };
             frames.push((frame.into_buffer(), delay));
             elapsed += u64::from(delay);
-            if elapsed >= MAX_ANIMATED_MS || frames.len() >= 180 {
+            if elapsed >= MAX_ANIMATED_MS || frames.len() >= MAX_ANIMATED_FRAMES {
                 break;
             }
         }
@@ -291,7 +536,7 @@ fn decode_animated_image(bytes: &[u8]) -> Result<Vec<(image::RgbaImage, u32)>, S
             let delay = (ts - last_ts).clamp(20, 2000) as u32;
             last_ts = ts;
             frames.push((rgba, delay));
-            if ts as u64 >= MAX_ANIMATED_MS || frames.len() >= 180 {
+            if ts as u64 >= MAX_ANIMATED_MS || frames.len() >= MAX_ANIMATED_FRAMES {
                 break;
             }
         }
@@ -314,7 +559,12 @@ fn encode_animated_frames(
 ) -> Result<Vec<u8>, String> {
     let prepared: Vec<(image::RgbaImage, u32)> = raw_frames
         .iter()
-        .map(|(img, delay)| (crop_and_scale(img, crop, transparent), (*delay).clamp(20, 2000)))
+        .map(|(img, delay)| {
+            (
+                crop_and_scale(img, crop, transparent),
+                (*delay).clamp(20, 2000),
+            )
+        })
         .collect();
 
     let mut smallest = Vec::new();
@@ -324,6 +574,9 @@ fn encode_animated_frames(
         (2, 50.0),
         (2, 35.0),
         (3, 25.0),
+        (4, 20.0),
+        (6, 15.0),
+        (8, 10.0),
     ] {
         let webp = encode_webp_animation(&prepared, stride, quality)?;
         if webp.len() <= ANIMATED_LIMIT {
@@ -390,7 +643,7 @@ fn make_video_sticker(
     trim_duration: f32,
 ) -> Result<Vec<u8>, String> {
     let start = trim_start.max(0.0);
-    let duration = trim_duration.clamp(0.5, 6.0);
+    let duration = trim_duration.max(0.5);
 
     if ffmpeg_available() {
         let filter_base = format!(
@@ -401,19 +654,52 @@ fn make_video_sticker(
             crop.y
         );
         let mut smallest = Vec::new();
-        for (fps, quality) in [(15, 75), (12, 60), (10, 45), (8, 35), (6, 25)] {
+        // About 150 frames fit in 1 MB, so a long clip starts at fewer frames
+        // per second instead of trying every finer step first.
+        const LADDER: [(u32, u32); 10] = [
+            (15, 75),
+            (12, 60),
+            (10, 50),
+            (8, 40),
+            (6, 32),
+            (5, 26),
+            (4, 22),
+            (3, 18),
+            (2, 14),
+            (1, 10),
+        ];
+        let budget = (150.0 / duration).floor() as u32;
+        let first = LADDER
+            .iter()
+            .position(|(fps, _)| *fps <= budget.max(1))
+            .unwrap_or(LADDER.len() - 1);
+        for &(fps, quality) in &LADDER[first..] {
             let vf = format!("{filter_base},fps={fps}");
-            let output = std::process::Command::new("ffmpeg")
-                .args(["-v", "error", "-ss", &format!("{start:.2}"), "-t", &format!("{duration:.2}"), "-i"])
+            let output = crate::util::hidden_command("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-ss",
+                    &format!("{start:.2}"),
+                    "-t",
+                    &format!("{duration:.2}"),
+                    "-i",
+                ])
                 .arg(source)
                 .args([
-                    "-vf", &vf,
-                    "-vcodec", "libwebp",
-                    "-loop", "0",
-                    "-preset", "default",
+                    "-vf",
+                    &vf,
+                    "-vcodec",
+                    "libwebp",
+                    "-loop",
+                    "0",
+                    "-preset",
+                    "default",
                     "-an",
-                    "-q:v", &quality.to_string(),
-                    "-f", "webp",
+                    "-q:v",
+                    &quality.to_string(),
+                    "-f",
+                    "webp",
                     "pipe:1",
                 ])
                 .output()
@@ -433,8 +719,8 @@ fn make_video_sticker(
     }
 
     // In-process H.264 MP4 fallback when ffmpeg is not installed.
-    let bytes = std::fs::read(source)
-        .map_err(|error| format!("Não foi possível ler o vídeo: {error}"))?;
+    let bytes =
+        std::fs::read(source).map_err(|error| format!("Não foi possível ler o vídeo: {error}"))?;
     let (_, _, _, all_frames) = crate::animation::decode_mp4_rgba(&bytes, 240).ok_or_else(|| {
         "Não foi possível decodificar este vídeo sem ffmpeg. Instale o ffmpeg para converter vídeos em figurinhas.".to_owned()
     })?;
@@ -521,9 +807,10 @@ mod tests {
         {
             let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
             for step in 0..3u8 {
-                let frame_img = image::RgbaImage::from_fn(u32::from(width), u32::from(height), |x, _| {
-                    image::Rgba([step * 80, (x % 255) as u8, 120, 255])
-                });
+                let frame_img =
+                    image::RgbaImage::from_fn(u32::from(width), u32::from(height), |x, _| {
+                        image::Rgba([step * 80, (x % 255) as u8, 120, 255])
+                    });
                 let frame = image::Frame::from_parts(
                     frame_img,
                     0,
@@ -601,13 +888,102 @@ mod tests {
     }
 
     #[test]
+    fn a_sound_becomes_a_small_ogg_opus_clip_and_a_silent_video_has_none() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp");
+        let tone = dir.path().join("tone.mp3");
+        let silent = dir.path().join("silent.mp4");
+        for (args, out) in [
+            (
+                vec!["-f", "lavfi", "-i", "sine=frequency=440:duration=8"],
+                &tone,
+            ),
+            (
+                vec![
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=red:s=64x64:d=2",
+                    "-pix_fmt",
+                    "yuv420p",
+                ],
+                &silent,
+            ),
+        ] {
+            let status = crate::util::hidden_command("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(args)
+                .arg(out)
+                .status()
+                .expect("ffmpeg");
+            assert!(status.success());
+        }
+        let clip = dir.path().join("clip.ogg");
+        let seconds = make_sound(&tone, 2.0, Some(3.0), &clip).expect("sound");
+        assert_eq!(seconds, Some(3));
+        let bytes = std::fs::read(&clip).expect("clip");
+        assert!(bytes.starts_with(b"OggS"));
+        assert!(bytes.windows(8).any(|w| w == b"OpusHead"));
+        assert!(bytes.len() < 1_000_000);
+        let length = sound_duration(&clip).expect("probe").expect("length");
+        assert!((length - 3.0).abs() < 0.3, "{length}");
+
+        let none = dir.path().join("none.ogg");
+        assert_eq!(make_sound(&silent, 0.0, Some(2.0), &none), Ok(None));
+    }
+
+    #[test]
+    fn a_long_video_clip_is_kept_whole_and_still_fits_in_one_megabyte() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp");
+        let mp4_path = dir.path().join("long.mp4");
+        let status = crate::util::hidden_command("ffmpeg")
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc=duration=20:size=320x240:rate=25")
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&mp4_path)
+            .status()
+            .expect("ffmpeg");
+        assert!(status.success());
+        let inspected =
+            inspect_media(&mp4_path, StickerSourceKind::Video, dir.path()).expect("inspects video");
+        assert!(
+            inspected
+                .playable
+                .as_ref()
+                .is_some_and(|path| path.is_file())
+        );
+        let (webp, animated) = make_media(
+            &mp4_path,
+            StickerSourceKind::Video,
+            StickerCrop::centered(320, 240),
+            false,
+            0.0,
+            20.0,
+            &[],
+        )
+        .expect("makes a 20 second sticker");
+        assert!(animated);
+        assert!(webp.len() <= ANIMATED_LIMIT, "{} bytes", webp.len());
+        let mut last = 0;
+        for frame in webp_animation::Decoder::new(&webp).expect("decodes") {
+            last = frame.timestamp();
+        }
+        assert!(last >= 18_000, "plays for {last} ms, not the whole clip");
+    }
+
+    #[test]
     fn a_video_clip_becomes_a_512_pixel_animated_webp_sticker() {
         if !ffmpeg_available() {
             return;
         }
         let dir = tempfile::tempdir().expect("temp");
         let mp4_path = dir.path().join("clip.mp4");
-        let status = std::process::Command::new("ffmpeg")
+        let status = crate::util::hidden_command("ffmpeg")
             .args([
                 "-y",
                 "-v",
@@ -624,8 +1000,8 @@ mod tests {
             .expect("ffmpeg");
         assert!(status.success(), "ffmpeg generated test mp4");
 
-        let inspected = inspect_media(&mp4_path, StickerSourceKind::Video, dir.path())
-            .expect("inspects video");
+        let inspected =
+            inspect_media(&mp4_path, StickerSourceKind::Video, dir.path()).expect("inspects video");
         assert_eq!(inspected.kind, StickerSourceKind::Video);
         assert!(inspected.preview.is_file());
         assert_eq!((inspected.width, inspected.height), (160, 120));

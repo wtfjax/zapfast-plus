@@ -36,6 +36,8 @@ pub struct Account {
     pub link_previews_disabled: bool,
     pub chats: Vec<Chat>,
     pub contacts: HashMap<String, Contact>,
+    /// Member labels (WhatsApp's per-group member tags), by `(chat, member)`.
+    pub member_labels: HashMap<(ChatId, String), String>,
     pub conversations: HashMap<ChatId, Conversation>,
     pub open_chat: Option<ChatId>,
     /// The background-history state last sent to this account's worker: the
@@ -189,6 +191,7 @@ impl Account {
             link_previews_disabled: false,
             chats: Vec::new(),
             contacts: HashMap::new(),
+            member_labels: HashMap::new(),
             conversations: HashMap::new(),
             open_chat,
             prefetch_sent: None,

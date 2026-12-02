@@ -278,6 +278,7 @@ pub fn content_description(locale: Locale, content: &Content, text: &str) -> Str
                 .unwrap_or_else(|| gettext(locale, "Disappearing messages").into_owned())
         }
         Content::Revoked => gettext(locale, "This message was deleted").into_owned(),
+        Content::GroupMembers { .. } => content.summary(),
         Content::Unsupported { what } => fill(
             &gettext(locale, "Unsupported message ({what})"),
             &[("what", what)],

@@ -945,9 +945,7 @@ impl Worker {
         }
         self.stickers_syncing = true;
         self.emit(Event::StickerSyncing(true));
-        log::info!(
-            "starting full sticker sync with phone (manual={manual})"
-        );
+        log::info!("starting full sticker sync with phone (manual={manual})");
         let commands = self.commands.clone();
         tokio::spawn(async move {
             use whatsapp_rust::WAPatchName;
@@ -984,8 +982,8 @@ impl Worker {
         self.emit_stickers();
         if manual {
             let fav_count = self.saved_stickers().len();
-            let pending_favs = self.favorite_fetches.len()
-                + usize::from(!self.sticker_pace.is_empty());
+            let pending_favs =
+                self.favorite_fetches.len() + usize::from(!self.sticker_pace.is_empty());
             if complete {
                 if pending_favs > 0 || self.picker_downloads() > 0 {
                     self.emit(Event::Info(format!(

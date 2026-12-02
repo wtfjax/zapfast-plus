@@ -831,8 +831,7 @@ pub fn tray_template_rgba(size: usize) -> Vec<u8> {
     // stroke coverage so both shapes cut cleanly out of the template.
     const STROKE_RED: f32 = 207.0;
     for pixel in rgba.as_chunks_mut::<4>().0 {
-        let stroke =
-            ((f32::from(pixel[0]) - f32::from(pixel[1])) / STROKE_RED).clamp(0.0, 1.0);
+        let stroke = ((f32::from(pixel[0]) - f32::from(pixel[1])) / STROKE_RED).clamp(0.0, 1.0);
         let disc = 1.0 - stroke;
         pixel[3] = (f32::from(pixel[3]) * disc).round() as u8;
         pixel[0] = 0;
@@ -1519,4 +1518,19 @@ mod international_phone_tests {
             assert!(super::international_phone(input).is_none(), "{input}");
         }
     }
+}
+
+/// A command for a helper program such as `ffmpeg`. On Windows it runs
+/// without a console window: ZapFast has none of its own, so each console
+/// program would otherwise flash a terminal on screen.
+pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
 }

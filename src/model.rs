@@ -896,6 +896,14 @@ pub enum Content {
         /// The new duration in seconds; `0` means the timer was turned off.
         seconds: u32,
     },
+    /// Someone joined, left, was added or removed, or changed admin rights
+    /// in a group, drawn as a centred system row. The message's `from_me` and
+    /// `sender` say who made the change; `members` are the people it touched.
+    #[serde(rename = "group_members")]
+    GroupMembers {
+        change: MemberChange,
+        members: Vec<String>,
+    },
     /// Unsupported content with a user-facing description.
     Unsupported {
         what: String,
@@ -949,11 +957,56 @@ pub const CALL_LINK_CHAT: &str = "zapfast-call-link";
 /// setting changes. They are local system rows, never sent anywhere.
 pub const TIMER_NOTICE_PREFIX: &str = "zapfast-timer-";
 
+/// The id prefix of the join, leave, add and remove notices ZapFast files from
+/// live group notifications. They are local system rows, never sent anywhere.
+pub const GROUP_NOTICE_PREFIX: &str = "zapfast-group-";
+
+/// What happened to the members named by a [`Content::GroupMembers`] row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberChange {
+    /// Added by someone else.
+    Added,
+    /// Joined on their own, by a link or an approved request.
+    Joined,
+    /// Removed by someone else.
+    Removed,
+    /// Left on their own.
+    Left,
+    /// Made an admin.
+    Promoted,
+    /// No longer an admin.
+    Demoted,
+}
+
+/// The line a member notice reads, in Portuguese, given who made the change
+/// and the names of the people it touched.
+pub fn member_change_line(change: MemberChange, actor: &str, members: &[String]) -> String {
+    let who = match members.len() {
+        0 => "alguém".to_owned(),
+        1 => members[0].clone(),
+        n => format!("{} e {}", members[..n - 1].join(", "), members[n - 1]),
+    };
+    let plural = members.len() > 1;
+    match change {
+        MemberChange::Added => format!("{actor} adicionou {who}"),
+        MemberChange::Joined if plural => format!("{who} entraram"),
+        MemberChange::Joined => format!("{who} entrou"),
+        MemberChange::Removed => format!("{actor} removeu {who}"),
+        MemberChange::Left if plural => format!("{who} saíram"),
+        MemberChange::Left => format!("{who} saiu"),
+        MemberChange::Promoted if plural => format!("{actor} tornou {who} admins"),
+        MemberChange::Promoted => format!("{actor} tornou {who} admin"),
+        MemberChange::Demoted if plural => format!("{who} não são mais admins"),
+        MemberChange::Demoted => format!("{who} não é mais admin"),
+    }
+}
+
 /// Whether `id` is one ZapFast made up for a row of its own, which no server
 /// ever issued: a call entry, or a disappearing-timer notice. Nothing sent to
 /// WhatsApp may name such an id.
 pub fn local_message_id(id: &str) -> bool {
-    id.starts_with(CALL_ENTRY_PREFIX) || timer_notice_id(id)
+    id.starts_with(CALL_ENTRY_PREFIX) || timer_notice_id(id) || id.starts_with(GROUP_NOTICE_PREFIX)
 }
 
 /// Whether `id` names a disappearing-timer notice.
@@ -1491,6 +1544,21 @@ impl Content {
                     .unwrap_or_else(|| "Disappearing messages changed".to_owned())
             }
             Self::Revoked => "This message was deleted".to_owned(),
+            Self::GroupMembers { change, members } => {
+                let label = match change {
+                    MemberChange::Added => "Member added",
+                    MemberChange::Joined => "Member joined",
+                    MemberChange::Removed => "Member removed",
+                    MemberChange::Left => "Member left",
+                    MemberChange::Promoted => "New admin",
+                    MemberChange::Demoted => "Admin removed",
+                };
+                if members.len() > 1 {
+                    format!("{label} ({})", members.len())
+                } else {
+                    label.to_owned()
+                }
+            }
             Self::Unsupported { what } => format!("Unsupported message ({what})"),
             Self::PhoneOnly {
                 live_location: true,
@@ -2486,6 +2554,15 @@ pub enum StickerSourceKind {
     Video,
 }
 
+/// A file the sticker creator is still preparing after it was picked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StickerLoad {
+    /// The picture, GIF or video the sticker is made from.
+    Source,
+    /// The sound the sticker plays.
+    Sound,
+}
+
 /// Inspected metadata for a picked sticker source file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StickerSourceInspection {
@@ -2496,6 +2573,10 @@ pub struct StickerSourceInspection {
     pub height: u32,
     pub transparent: bool,
     pub duration_secs: Option<f32>,
+    /// A small H.264 copy of a video that the built-in player can play.
+    pub playable: Option<PathBuf>,
+    /// Loudness of the soundtrack from start to end, 0 to 1.
+    pub peaks: Vec<f32>,
 }
 
 /// A finished sticker created by the built-in sticker maker, ready to preview,
@@ -2506,6 +2587,34 @@ pub struct CreatedSticker {
     pub animated: bool,
     pub bytes: usize,
     pub added_to_whatsapp: bool,
+    /// Ogg/Opus clip that plays with the sticker, when it was made with sound.
+    pub sound: Option<PathBuf>,
+}
+
+/// A sound picked in the sticker maker: an audio file or another video's soundtrack.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StickerSoundChoice {
+    pub path: PathBuf,
+    pub name: String,
+    pub duration_secs: Option<f32>,
+    /// Ogg/Opus copy of the whole file, for listening before choosing.
+    pub preview: PathBuf,
+    /// Loudness from start to end, 0 to 1.
+    pub peaks: Vec<f32>,
+    /// Where the clip starts in the file, in seconds.
+    pub start: f32,
+    /// How long the clip lasts, in seconds.
+    pub length: f32,
+}
+
+/// The part of a file the sticker maker turns into a sticker's sound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StickerSoundJob {
+    pub path: PathBuf,
+    pub start: f32,
+    pub length: Option<f32>,
+    /// A video with no soundtrack makes a silent sticker instead of failing.
+    pub optional: bool,
 }
 
 /// A picture, animated GIF/WebP, or video on its way to becoming a sticker.
@@ -2537,6 +2646,14 @@ pub struct StickerDraft {
     pub error: Option<String>,
     /// Finished 512x512 WebP ready for preview and "Add to WhatsApp".
     pub created: Option<CreatedSticker>,
+    /// Sound picked for the sticker, which wins over a video's own sound.
+    pub sound: Option<StickerSoundChoice>,
+    /// A video sticker keeps the video's own sound when no other is picked.
+    pub video_sound: bool,
+    /// A small H.264 copy of a video that the built-in player can play.
+    pub playable: Option<PathBuf>,
+    /// Loudness of a video's soundtrack from start to end, 0 to 1.
+    pub peaks: Vec<f32>,
 }
 
 /// Sticker pack stored as a folder of WebP files, imported or made here.
@@ -3300,6 +3417,8 @@ pub enum Action {
     OpenStickerMaker,
     /// Opens a file picker filtered for a specific sticker source kind.
     PickStickerSource(StickerSourceKind),
+    /// Opens a file picker for the sound of the sticker being made.
+    PickStickerSound,
     /// Converts the active sticker draft into a 512x512 WebP and displays its
     /// preview inside the sticker maker so the user can add it to WhatsApp.
     CreateSticker,

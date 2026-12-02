@@ -197,9 +197,139 @@ pub fn save(dir: &Path, path: &Path) -> Result<String, String> {
     Ok(hash)
 }
 
+/// The sound of an audio sticker, kept beside the saved stickers so the same
+/// picture goes out with its sound wherever it is sent from: Saved, Recent,
+/// a pack, or a chat.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StickerSound {
+    pub path: PathBuf,
+    pub mime: String,
+    pub seconds: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct SoundMeta {
+    mime: String,
+    #[serde(default)]
+    seconds: Option<u32>,
+}
+
+/// Sounds live in `sounds/` under the saved-sticker folder, named by the
+/// content hash of their sticker. The folder holds no WebP files, so the
+/// Saved shelf never lists it.
+fn sounds_dir(root: &Path) -> PathBuf {
+    root.join("sounds")
+}
+
+/// Remembers `audio` as the sound of the sticker file `sticker`. The first
+/// sound recorded for a picture wins, so a later copy cannot replace it.
+pub fn remember_sound(
+    root: &Path,
+    sticker: &Path,
+    audio: &Path,
+    mime: &str,
+    seconds: Option<u32>,
+) -> Result<(), String> {
+    store_sound(root, sticker, audio, mime, seconds, false)
+}
+
+/// Gives a sticker made here its sound, replacing any it had before.
+pub fn set_sound(
+    root: &Path,
+    sticker: &Path,
+    audio: &Path,
+    mime: &str,
+    seconds: Option<u32>,
+) -> Result<(), String> {
+    store_sound(root, sticker, audio, mime, seconds, true)
+}
+
+fn store_sound(
+    root: &Path,
+    sticker: &Path,
+    audio: &Path,
+    mime: &str,
+    seconds: Option<u32>,
+    replace: bool,
+) -> Result<(), String> {
+    let bytes = std::fs::read(sticker).map_err(|error| error.to_string())?;
+    let hash = content_hash(&bytes);
+    let dir = sounds_dir(root);
+    let clip = dir.join(format!("{hash}.audio"));
+    if clip.is_file() && !replace {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let meta = SoundMeta {
+        mime: mime.to_owned(),
+        seconds,
+    };
+    let json = serde_json::to_vec(&meta).map_err(|error| error.to_string())?;
+    std::fs::write(dir.join(format!("{hash}.json")), json).map_err(|error| error.to_string())?;
+    std::fs::copy(audio, &clip).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// The sound remembered for a sticker with these bytes, if any.
+pub fn sound_for(root: &Path, sticker_bytes: &[u8]) -> Option<StickerSound> {
+    let hash = content_hash(sticker_bytes);
+    let dir = sounds_dir(root);
+    let path = dir.join(format!("{hash}.audio"));
+    if !path.is_file() {
+        return None;
+    }
+    let meta: SoundMeta = std::fs::read(dir.join(format!("{hash}.json")))
+        .ok()
+        .and_then(|json| serde_json::from_slice(&json).ok())
+        .unwrap_or_default();
+    let mime = if meta.mime.trim().is_empty() {
+        "audio/ogg; codecs=opus".to_owned()
+    } else {
+        meta.mime
+    };
+    Some(StickerSound {
+        path,
+        mime,
+        seconds: meta.seconds,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sticker_keeps_its_sound_wherever_its_picture_is_copied() {
+        let root = tempfile::tempdir().expect("temp");
+        let saved_dir = root.path().join("saved");
+        let cached = sticker(&root.path().join("cache"), "msg-1.webp", b"sun");
+        let clip = sticker(&root.path().join("cache"), "msg-1.ogg", b"sound");
+        remember_sound(
+            &saved_dir,
+            &cached,
+            &clip,
+            "audio/ogg; codecs=opus",
+            Some(3),
+        )
+        .expect("keeps");
+
+        let sound = sound_for(&saved_dir, b"sun").expect("found by content");
+        assert_eq!(std::fs::read(&sound.path).expect("reads"), b"sound");
+        assert_eq!(sound.mime, "audio/ogg; codecs=opus");
+        assert_eq!(sound.seconds, Some(3));
+        assert!(sound_for(&saved_dir, b"moon").is_none());
+
+        // A second clip for the same picture does not replace the first.
+        let other = sticker(&root.path().join("cache"), "msg-2.ogg", b"other");
+        remember_sound(&saved_dir, &cached, &other, "audio/mp4", None).expect("ignored");
+        assert_eq!(
+            std::fs::read(sound_for(&saved_dir, b"sun").expect("still").path).expect("reads"),
+            b"sound"
+        );
+
+        // The sound folder never shows up as a saved sticker.
+        assert!(saved(&saved_dir).is_empty());
+    }
 
     fn sticker(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
         std::fs::create_dir_all(dir).expect("dirs");
